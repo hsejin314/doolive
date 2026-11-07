@@ -31,8 +31,9 @@ void main() {
     expect(s.moving, const Duration(seconds: 50)); // 2 m/s everywhere
     expect(s.maxSpeed, closeTo(2, 0.05));
     expect(s.avgSpeed, closeTo(2, 0.05));
-    // Recorder time wins over the estimate.
+    // Recorder time wins over the estimate, and total time is never shorter than moving time.
     expect(Stats.of(pts, 40).moving, const Duration(seconds: 40));
+    expect(Stats.of(pts, 70).duration, const Duration(seconds: 70));
   });
 
   test('stats: standing still is not moving time', () {

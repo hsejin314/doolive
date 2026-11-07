@@ -92,7 +92,7 @@ class ActivityCard extends StatelessWidget {
           ),
           SizedBox(
             height: 150,
-            child: Row(children: [
+            child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               Expanded(
                 child: Container(
                   color: const Color(0xFFEFF3EE),

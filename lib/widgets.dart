@@ -55,6 +55,7 @@ class RoutePainter extends CustomPainter {
     }
     const pad = 12.0;
     final w = size.width - pad * 2, h = size.height - pad * 2;
+    if (w <= 0 || h <= 0) return; // a negative scale would draw the route tiny and flipped
     final scale = math.min(w / math.max(maxX - minX, 1e-9), h / math.max(maxY - minY, 1e-9));
     final ox = pad + (w - (maxX - minX) * scale) / 2, oy = pad + (h - (maxY - minY) * scale) / 2;
     Offset at(TrackPoint p) => Offset(ox + (p.lng * k - minX) * scale, oy + (maxY - p.lat) * scale);

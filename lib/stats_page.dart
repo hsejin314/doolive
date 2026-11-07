@@ -47,6 +47,7 @@ class _StatsPageState extends State<StatsPage> {
                   ButtonSegment(value: Period.all, label: Text('전체')),
                 ],
                 selected: {period},
+                showSelectedIcon: false,
                 onSelectionChanged: (s) => setState(() => period = s.first),
               ),
               const SizedBox(height: 16),

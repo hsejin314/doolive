@@ -144,9 +144,11 @@ class Stats {
       }
     }
 
+    // The recorder's timer also counts the wait for the first fix, so it can exceed the point span.
+    final span = pts.last.t.difference(pts.first.t);
     return Stats._(
       distance: cum.last,
-      duration: pts.last.t.difference(pts.first.t),
+      duration: Duration(seconds: math.max(span.inSeconds, moving)),
       moving: Duration(seconds: moving),
       maxSpeed: maxSpeed,
       maxSpeedIndex: maxSpeedIndex,

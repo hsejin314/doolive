@@ -72,8 +72,22 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
     return m..sort((x, y) => x.dist.compareTo(y.dist));
   }
 
+  // The SDK reports bad keys via onError, but an outdated Play services just keeps loading forever.
+  late final Timer _loadTimeout = Timer(const Duration(seconds: 25), () {
+    if (mounted && _phase == _Phase.loading && _error == null) {
+      setState(() => _error = '3D 지도가 25초 넘게 준비되지 않았어요. 인터넷 연결과 Google Play 서비스 업데이트를 확인하세요.');
+    }
+  });
+
+  @override
+  void initState() {
+    super.initState();
+    _loadTimeout; // start the timer
+  }
+
   @override
   void dispose() {
+    _loadTimeout.cancel();
     _ticker.dispose();
     _ch?.setMethodCallHandler(null);
     super.dispose();
@@ -411,7 +425,10 @@ class _ErrorCard extends StatelessWidget {
   Widget build(BuildContext context) => Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
-          child: _Glass(
+          child: Container(
+            padding: const EdgeInsets.all(16),
+            // Opaque: the SDK's own loading spinner sits underneath.
+            decoration: BoxDecoration(color: const Color(0xF2202124), borderRadius: BorderRadius.circular(16)),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
               const Icon(Icons.error_outline, color: Colors.white, size: 40),
               const SizedBox(height: 8),

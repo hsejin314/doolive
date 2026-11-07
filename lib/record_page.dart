@@ -130,7 +130,9 @@ class _RecordPageState extends State<RecordPage> {
       );
 
   Widget _panel(BuildContext context) {
-    final speed = r.state == RecState.recording ? r.speed : 0.0;
+    // No fix for a while (distanceFilter suppresses them when standing still) means we're stopped.
+    final fresh = r.current != null && DateTime.now().difference(r.current!.timestamp).inSeconds < 5;
+    final speed = r.state == RecState.recording && fresh ? r.speed : 0.0;
     return Card(
       margin: const EdgeInsets.all(12),
       child: Padding(
@@ -277,7 +279,8 @@ class _SaveActivityPageState extends State<SaveActivityPage> {
                     right: 0,
                     top: 0,
                     child: IconButton(
-                      icon: const Icon(Icons.cancel, color: Colors.white),
+                      style: IconButton.styleFrom(backgroundColor: Colors.black54),
+                      icon: const Icon(Icons.close, color: Colors.white, size: 18),
                       onPressed: () => setState(() => _photos.remove(p)),
                     ),
                   ),
