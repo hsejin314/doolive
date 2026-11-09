@@ -13,7 +13,10 @@
 - `lib/models.dart`: 데이터 모델, 통계, 지리 계산, GPX 파싱, 경로 보간(`RoutePath`). Flutter에 의존하지 않고 테스트 대상입니다.
 - `lib/store.dart`: `ActivityStore`(저장), `Recorder`(GPS 기록, foreground service)
 - `lib/*_page.dart`: 화면. 하단 탭은 홈 / 기록 / 통계입니다.
-- `lib/replay_page.dart`: 3D 스토리. **타임라인과 카메라 계산은 Dart가 하고**, 프레임마다 `setCamera`를 보냅니다.
+- `lib/replay_page.dart`: 3D 스토리(가로 화면). **타임라인과 카메라 계산은 Dart가 하고**, 프레임마다 `setCamera`를 보냅니다.
+  - 흐름: 제목 → 경로 비행(사진 지점에서 멈추고 사진을 전체 화면으로 보여 줌, 최고 지점 배지) → 전체 경로와 통계 → 엔드 카드
+- `android/.../RecordService.kt`: 스토리를 화면 녹화(MediaProjection → MediaRecorder)해 `Movies/Doolive`에 MP4로 저장합니다. 채널은 `doolive/recorder`(`start`/`go`/`stop`)입니다.
+  - Map3DView는 Flutter가 캡처할 수 없는 GL 화면이라 화면 녹화를 씁니다. Android 14 이상의 "앱 하나만" 녹화는 Doolive 자신을 고를 수 없어서 전체 화면만 요청합니다.
 - `android/.../Map3DPlatformView.kt`: Google **Maps 3D SDK**(`play-services-maps3d`)의 `Map3DView`를 감싼 얇은 platform view. 채널 이름은 `doolive/map3d_<id>`입니다.
   - Map3DView는 한 번에 하나만 활성화할 수 있고, 지도 상태가 뷰끼리 공유됩니다. 그래서 dispose할 때 추가한 선과 마커를 직접 제거합니다.
 - 2D 지도는 `google_maps_flutter`를 씁니다.
@@ -31,6 +34,7 @@ flutter run
 ```
 - 에뮬레이터 AVD 이름은 `doolive`(Pixel 7, API 35, Google APIs)입니다. 실행하려면 BIOS에서 가상화(SVM)가 켜져 있어야 합니다.
 - 가짜 GPS 위치: `adb emu geo fix <경도> <위도> <고도>`
+- 에뮬레이터의 Play 서비스는 3D 지도 모듈을 받지 못합니다. 3D 지도 없이 스토리 화면 구성과 녹화를 확인하려면 `--dart-define=FAKE_3D=true`를 붙여 실행합니다. 3D 지도 자체는 실제 폰에서 확인합니다.
 
 ## 규칙
 - 사용자 응답과 문서는 한국어로 씁니다.
