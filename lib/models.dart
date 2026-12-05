@@ -42,15 +42,18 @@ class Activity {
     required this.title,
     required this.type,
     required this.points,
-    this.photos = const [],
+    List<PhotoMoment>? photos,
     this.movingSeconds,
-  });
+    StoryOptions? story,
+  })  : photos = photos ?? [],
+        story = story ?? StoryOptions();
 
   final String id;
   String title;
   ActivityType type;
   final List<TrackPoint> points;
-  final List<PhotoMoment> photos;
+  final List<PhotoMoment> photos; // kept in time order; the story editor adds and removes them
+  final StoryOptions story;
 
   /// Recorder elapsed time without pauses. Null for imported activities (estimated instead).
   final int? movingSeconds;
@@ -65,6 +68,7 @@ class Activity {
         'movingSeconds': movingSeconds,
         'points': [for (final p in points) p.toJson()],
         'photos': [for (final p in photos) p.toJson()],
+        'story': story.toJson(),
       };
 
   factory Activity.fromJson(Map<String, dynamic> j) => Activity(
@@ -74,6 +78,24 @@ class Activity {
         movingSeconds: j['movingSeconds'] as int?,
         points: [for (final p in j['points'] as List) TrackPoint.fromJson(p as List)],
         photos: [for (final p in j['photos'] as List) PhotoMoment.fromJson(p as Map<String, dynamic>)],
+        story: StoryOptions.fromJson(j['story'] as Map<String, dynamic>? ?? const {}),
+      );
+}
+
+/// What the story editor lets the user tune; saved with the activity.
+class StoryOptions {
+  StoryOptions({this.photoSeconds = 3, this.speed = 1, this.zoom = 1, this.badges = true});
+  double photoSeconds; // how long each photo stays on screen
+  double speed; // flight along the route; 1 is the automatic pace
+  double zoom; // camera distance; below 1 is closer
+  bool badges; // highest point and top speed
+
+  Map<String, dynamic> toJson() => {'photoSeconds': photoSeconds, 'speed': speed, 'zoom': zoom, 'badges': badges};
+  factory StoryOptions.fromJson(Map<String, dynamic> j) => StoryOptions(
+        photoSeconds: (j['photoSeconds'] as num?)?.toDouble() ?? 3,
+        speed: (j['speed'] as num?)?.toDouble() ?? 1,
+        zoom: (j['zoom'] as num?)?.toDouble() ?? 1,
+        badges: j['badges'] as bool? ?? true,
       );
 }
 
@@ -194,8 +216,9 @@ class RoutePath {
   final List<double> cum;
   double get length => cum.last;
 
-  /// Interpolated point at distance [d]; [index] is the segment start (pts[index]..pts[index+1]).
-  ({double lat, double lng, double alt, DateTime t, int index}) at(double d) {
+  /// Interpolated point at distance [d]; [index] is the segment start (pts[index]..pts[index+1]) and [f] how
+  /// far along that segment the point is (0..1).
+  ({double lat, double lng, double alt, DateTime t, int index, double f}) at(double d) {
     d = d.clamp(0, length);
     var lo = 0, hi = cum.length - 1;
     while (hi - lo > 1) {
@@ -217,7 +240,16 @@ class RoutePath {
       alt: lerp(a.alt, b.alt),
       t: DateTime.fromMillisecondsSinceEpoch(ms),
       index: lo,
+      f: f,
     );
+  }
+
+  /// Distance along the route at time [t]; before the start it is 0, after the end the whole length.
+  double distanceAt(DateTime t) {
+    final i = pts.indexWhere((p) => !p.t.isBefore(t));
+    if (i <= 0) return i == 0 ? 0 : length;
+    final a = pts[i - 1], span = pts[i].t.difference(a.t).inMilliseconds;
+    return cum[i - 1] + (cum[i] - cum[i - 1]) * t.difference(a.t).inMilliseconds / span; // span > 0: a is before t
   }
 
   /// Index of the point closest to (lat, lng).
@@ -251,6 +283,54 @@ List<TrackPoint> downsample(List<TrackPoint> pts, int maxPoints) {
   return out;
 }
 
+/// Takes GPS jumps out of a route: every point moves to the median position (latitude and longitude apart) of
+/// the [radius] points either side of it. A few fixes thrown far off drop back into line, where an average
+/// would only spread the jump out. A turn stays where it is; the tip of a U-turn is clipped by about half of
+/// [radius] points. Towards the ends the window shrinks, so the start and the finish stay where they are.
+List<TrackPoint> despike(List<TrackPoint> pts, int radius) {
+  double median(Iterable<double> values) {
+    final v = values.toList()..sort();
+    return v[v.length ~/ 2];
+  }
+
+  return [
+    for (final (i, p) in pts.indexed)
+      () {
+        final r = math.min(radius, math.min(i, pts.length - 1 - i)), near = pts.sublist(i - r, i + r + 1);
+        return TrackPoint(median(near.map((q) => q.lat)), median(near.map((q) => q.lng)), p.alt, p.t);
+      }(),
+  ];
+}
+
+/// Takes the GPS wobble out of a route: every point moves to the average position of the run of points around
+/// it that stay within [metres] of it, the nearer ones counting for more. Within [metres] as the crow flies,
+/// not along the route: the knot of points a standstill leaves is hundreds of metres of route in one small
+/// place, and this folds all of it into that place. Towards the ends the reach shrinks, so the start and the
+/// finish stay where they are.
+List<TrackPoint> smoothRoute(List<TrackPoint> pts, double metres) {
+  final cum = cumulativeDistance(pts);
+  return [
+    for (final (i, p) in pts.indexed)
+      () {
+        final reach = math.min(metres, math.min(cum[i], cum.last - cum[i]));
+        var lat = p.lat, lng = p.lng, sum = 1.0;
+        // ponytail: a standstill of n points costs n² here (an hour of restless fixes: a second or two).
+        // Thin the knot out first if longer ones turn up.
+        for (final step in const [-1, 1]) {
+          for (var k = i + step; k >= 0 && k < pts.length; k += step) {
+            // Fading to nothing at the edge of the reach: a point coming into it or leaving it doesn't tug.
+            final w = 1 - haversine(p.lat, p.lng, pts[k].lat, pts[k].lng) / reach;
+            if (!(w > 0)) break; // out of reach (or no reach at all: the ends)
+            lat += pts[k].lat * w;
+            lng += pts[k].lng * w;
+            sum += w;
+          }
+        }
+        return TrackPoint(lat / sum, lng / sum, p.alt, p.t);
+      }(),
+  ];
+}
+
 /// Moving-average altitude (window of 2*[radius]+1 points) so the 3D camera doesn't bob.
 List<TrackPoint> smoothAltitude(List<TrackPoint> pts, int radius) => [
       for (var i = 0; i < pts.length; i++)
@@ -263,6 +343,37 @@ List<TrackPoint> smoothAltitude(List<TrackPoint> pts, int radius) => [
           return sum / (to - from + 1);
         }(), pts[i].t),
     ];
+
+// ---------- photos ----------
+
+/// Index of the route point where a photo belongs, or null when its metadata can't tell (the user places it
+/// then). The position decides. The capture time only picks between passes when the route goes through the
+/// same place twice (out and back), and stands in when there is no position on this route.
+int? placePhoto(List<TrackPoint> pts, {double? lat, double? lng, DateTime? t}) {
+  final timed = t != null && !t.isBefore(pts.first.t) && !t.isAfter(pts.last.t);
+  if (lat != null && lng != null) {
+    final off = [for (final p in pts) haversine(lat, lng, p.lat, p.lng)];
+    final closest = off.reduce(math.min);
+    if (closest <= 300) {
+      // Every point about as close as the closest one is a candidate.
+      int? best;
+      for (var i = 0; i < pts.length; i++) {
+        if (off[i] > closest + 30) continue;
+        final better = best == null ||
+            (timed
+                ? pts[i].t.difference(t).abs() < pts[best].t.difference(t).abs()
+                : off[i] < off[best]);
+        if (better) best = i;
+      }
+      return best;
+    }
+  }
+  return timed ? pts.indexWhere((p) => !p.t.isBefore(t)) : null;
+}
+
+/// EXIF writes "2026:11:05 07:30:00", without a time zone: read as this phone's local time.
+DateTime? parseExifTime(String? s) =>
+    s == null ? null : DateTime.tryParse(s.replaceFirst(':', '-').replaceFirst(':', '-'));
 
 // ---------- GPX ----------
 
@@ -324,3 +435,17 @@ String fmtSpeed(double mps) => '${(mps * 3.6).toStringAsFixed(1)} km/h';
 
 String fmtDate(DateTime t) =>
     '${t.year}.${t.month}.${t.day} ${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+/// Monday 00:00 of the week [t] is in.
+DateTime weekStart(DateTime t) => DateTime(t.year, t.month, t.day - (t.weekday - 1));
+
+/// Distance per week over the last [weeks] weeks, oldest first; the last entry is the week [now] is in.
+List<double> weeklyDistance(Iterable<Activity> items, DateTime now, {int weeks = 8}) {
+  final out = List.filled(weeks, 0.0), start = weekStart(now);
+  for (final a in items) {
+    // Hours, rounded: a week with a daylight-saving change is an hour longer or shorter.
+    final i = weeks - 1 - (start.difference(weekStart(a.start)).inHours / 168).round();
+    if (i >= 0 && i < weeks) out[i] += a.stats.distance;
+  }
+  return out;
+}

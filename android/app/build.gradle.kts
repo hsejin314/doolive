@@ -24,7 +24,7 @@ android {
 
     defaultConfig {
         applicationId = "com.doolive.doolive"
-        minSdk = 24 // Maps 3D SDK requirement
+        minSdk = 24
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -43,10 +43,6 @@ kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
-}
-
-dependencies {
-    implementation("com.google.android.gms:play-services-maps3d:16.0.1")
 }
 
 flutter {

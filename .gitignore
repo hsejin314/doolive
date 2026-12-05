@@ -19,3 +19,6 @@
 
 # Secrets (Google Maps API key)
 android/secrets.properties
+
+# Built APKs and local backups. A built APK has the Maps API key baked into it.
+/dist/

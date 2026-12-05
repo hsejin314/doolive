@@ -3,25 +3,19 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'models.dart';
+import 'story_map.dart';
 import 'widgets.dart';
 
-/// `--dart-define=FAKE_3D=true` runs the story without a working 3D map (the emulator's Play services
-/// can't load it), so the overlays and video recording can still be tested there.
-const _fake3d = bool.fromEnvironment('FAKE_3D');
-
-/// A point the story reacts to: photos (shown full screen, the flight pauses) or a highlight pill.
+/// A point the story reacts to: photos (the flight stops, closes in and shows them full screen) or a
+/// highlight pill.
 class _Moment {
-  _Moment(this.dist, this.lat, this.lng, this.marker, {List<String>? photos, this.text, this.icon})
-      : photos = photos ?? [];
-  final double dist, lat, lng;
+  _Moment(this.dist, this.marker, {List<String>? photos, this.text, this.icon}) : photos = photos ?? [];
+  final double dist; // metres along the story's path
   final String marker;
   final List<String> photos;
   final String? text;
@@ -30,11 +24,41 @@ class _Moment {
 
 enum _Phase { loading, intro, run, outro, end, done }
 
-/// 3D flyover story of an activity on Google's photorealistic map (native Map3DView), shot in landscape
-/// so it can be screen-recorded into a wide video. Dart owns the timeline; native only renders.
+// Story timings in ms. Opening: the whole route under the title, then the dive to the start. A photo stop:
+// close in on the dot, show the photo (the editor says how long), let it close, pull back out. Closing: back
+// out over the whole route with a slow turn, then the end card.
+const _overviewMs = 4000, _diveMs = 4300, _closingMs = 12000, _endCardMs = 2500;
+const _zoomInMs = 1200.0, _closeMs = 500.0, _zoomOutMs = 900.0;
+
+// The story doesn't follow the points as recorded: GPS trouble in them would shake the dot and, with it, the
+// whole picture. Jumps come out first (despike: up to this many fixes in a row thrown off the line drop back
+// into it), then the wobble (smoothRoute, two passes of this many metres, which cut a sharp corner by some
+// 10 m; that doesn't show from the story's height).
+const _jumpFixes = 5, _calmMetres = 20.0;
+
+// What is left after that (a jump of more fixes can't be told from a detour) must not move the picture, so the
+// camera doesn't look at the dot. It looks at a point that glides along a far calmer copy of the route: the
+// same points, each averaged over what lies within this share of the camera's distance. It sweeps through a
+// corner where the dot turns it, and the dot stays within about a twentieth of the screen of the middle.
+const _glideShare = 0.15;
+
+/// Seconds the flight along [metres] of route takes at speed 1.
+double _flightSeconds(double metres) => (18 + metres / 1000 * 4).clamp(20, 60).toDouble();
+
+/// 3D flyover story of an activity over terrain (MapLibre, see [StoryMap]), shot in landscape so it
+/// makes a wide video. Dart owns the timeline; the map follows it. The activity's
+/// [StoryOptions] (set in the editor) say how fast, how close and how long on each photo.
 class ReplayPage extends StatefulWidget {
-  const ReplayPage({super.key, required this.activity});
+  const ReplayPage({super.key, required this.activity, this.record = false});
   final Activity activity;
+  final bool record; // make the video straight away and leave, instead of playing
+
+  /// Roughly how long the story of [a] runs with its current options.
+  static Duration lengthOf(Activity a) => Duration(
+      milliseconds: (_overviewMs + _diveMs + _closingMs + _endCardMs +
+              _flightSeconds(a.stats.distance) / a.story.speed * 1000 +
+              a.photos.length * (_zoomInMs + a.story.photoSeconds * 1000 + _closeMs + _zoomOutMs))
+          .round());
 
   @override
   State<ReplayPage> createState() => _ReplayPageState();
@@ -45,47 +69,57 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
   static const _recorder = MethodChannel('doolive/recorder');
 
   Activity get a => widget.activity;
-  late final RoutePath path = RoutePath(smoothAltitude(downsample(a.points, 400), 4));
-  late final double _runSeconds = (18 + path.length / 1000 * 4).clamp(20, 60).toDouble();
-  late final double _range = (path.length * 0.08).clamp(500, 2500).toDouble();
+  late final RoutePath path = RoutePath(smoothAltitude(
+      downsample(smoothRoute(smoothRoute(despike(a.points, _jumpFixes), _calmMetres), _calmMetres), 400), 4));
+  late final List<TrackPoint> _glide = smoothRoute(path.pts, _range * _glideShare); // point for point with path
+  // The smoothed path is shorter than the distance recorded; the counter still has to end on that number.
+  late final double _counted = path.length > 0 ? a.stats.distance / path.length : 1;
+  late final double _photoMs = a.story.photoSeconds * 1000;
+  late final double _runSeconds = _flightSeconds(path.length) / a.story.speed;
+  late final double _range = (path.length * 0.12).clamp(900, 3000) * a.story.zoom;
   late final double _look = (path.length * 0.04).clamp(80, 600).toDouble();
   late final List<_Moment> _moments = _buildMoments();
   late final ({double lat, double lng, double range}) _overview = _wholeRoute();
+  late final List<List<double>> _pathArgs = [for (final p in path.pts) [p.lat, p.lng, p.alt]];
 
-  MethodChannel? _ch;
+  MapCommand? _send;
   late final Ticker _ticker = createTicker(_tick);
   _Phase _phase = _Phase.loading;
   String? _error;
   bool _playing = true, _title = false, _recording = false;
   int _gen = 0; // bumped on every (re)start so stale async steps bail out
   double _d = 0; // metres along the route
-  double _heading = 0, _altOffset = 0;
-  Duration _last = Duration.zero, _lastPathSend = Duration.zero;
-  Duration _holdLeft = Duration.zero, _pillLeft = Duration.zero;
+  double _heading = 0;
+  double _stopMs = -1; // time into the current photo stop; negative while flying
+  double _drawn = 0; // where the distance and the chart were last redrawn
+  double _pillLeft = 0; // seconds
+  Duration _last = Duration.zero;
   int _next = 0; // next moment index
   _Moment? _shown, _pill;
 
   List<_Moment> _buildMoments() {
     final m = <_Moment>[];
-    final photos = [for (final p in a.photos) (d: path.cum[path.nearest(p.lat, p.lng)], p: p)]
+    // By time, not by position: an out-and-back route passes the same spot twice.
+    final photos = [for (final p in a.photos) (d: path.distanceAt(p.t), p: p)]
       ..sort((x, y) => x.d.compareTo(y.d));
     for (final x in photos) {
       // Two shots from almost the same spot share one screen, side by side.
       if (m.isNotEmpty && m.last.photos.length == 1 && x.d - m.last.dist < math.max(30, path.length * 0.01)) {
         m.last.photos.add(x.p.path);
       } else {
-        m.add(_Moment(x.d, x.p.lat, x.p.lng, '📷', photos: [x.p.path]));
+        m.add(_Moment(x.d, '📷', photos: [x.p.path]));
       }
     }
+    if (!a.story.badges) return m;
     final s = a.stats;
     if ((a.type == ActivityType.cycling || a.type == ActivityType.other) && s.maxSpeed > 0) {
       final p = a.points[s.maxSpeedIndex];
-      m.add(_Moment(path.cum[path.nearest(p.lat, p.lng)], p.lat, p.lng, '🚀 ${fmtSpeed(s.maxSpeed)}',
+      m.add(_Moment(path.cum[path.nearest(p.lat, p.lng)], '🚀 ${fmtSpeed(s.maxSpeed)}',
           text: '최고 속도 ${fmtSpeed(s.maxSpeed)}', icon: Icons.speed));
     }
     if (s.gain > 20) {
       final p = a.points[s.maxAltIndex];
-      m.add(_Moment(path.cum[path.nearest(p.lat, p.lng)], p.lat, p.lng, '⛰ ${s.maxAlt.round()} m',
+      m.add(_Moment(path.cum[path.nearest(p.lat, p.lng)], '⛰ ${s.maxAlt.round()} m',
           text: '최고 지점 ${s.maxAlt.round()} m', icon: Icons.terrain));
     }
     return m..sort((x, y) => x.dist.compareTo(y.dist));
@@ -102,12 +136,35 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
     return (lat: (s + n) / 2, lng: (w + e) / 2, range: math.max(haversine(s, w, n, e) * 1.6, 800.0));
   }
 
-  // The SDK reports bad keys via onError, but an outdated Play services just keeps loading forever.
+  /// Where the camera looks when the dot is [d] metres along the route (see [_glideShare]).
+  ({double lat, double lng}) _eye(double d) {
+    final p = path.at(d), a = _glide[p.index], b = _glide[math.min(p.index + 1, _glide.length - 1)];
+    return (lat: a.lat + (b.lat - a.lat) * p.f, lng: a.lng + (b.lng - a.lng) * p.f);
+  }
+
+  /// 0 while flying, 1 when closed in on a photo spot.
+  double get _zoom {
+    if (_stopMs < 0) return 0;
+    final out = (_stopMs - _zoomInMs - _photoMs - _closeMs) / _zoomOutMs;
+    return Curves.easeInOutCubic.transform((_stopMs < _zoomInMs ? _stopMs / _zoomInMs : 1 - out).clamp(0.0, 1.0));
+  }
+
+  // Without a network the map style never loads, and nothing else reports it.
   late final Timer _loadTimeout = Timer(const Duration(seconds: 25), () {
-    if (mounted && _phase == _Phase.loading && _error == null) {
-      setState(() => _error = '3D 지도가 25초 넘게 준비되지 않았어요. 인터넷 연결과 Google Play 서비스 업데이트를 확인하세요.');
-    }
+    if (_phase == _Phase.loading && _error == null) _fail('지도가 25초 넘게 준비되지 않았어요. 인터넷 연결을 확인하세요.');
   });
+
+  /// The map can't be shown. A video being made is given up: its progress screen would hide the message.
+  void _fail(String message) {
+    if (!mounted) return;
+    if (_recording) {
+      _recording = false;
+      _recorder.invokeMethod('stop', {'keep': false});
+    }
+    setState(() => _error = message);
+  }
+
+  Future<void>? _setup; // getting the phone ready to make the video; null when the story is only played
 
   @override
   void initState() {
@@ -115,6 +172,8 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
     SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _loadTimeout; // start the timer
+    _ticker; // made now: dispose() can't make it, and a story closed during its opening would get there first
+    if (widget.record) _setup = _record();
   }
 
   @override
@@ -122,40 +181,33 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
     if (_recording) _recorder.invokeMethod('stop', {'keep': false});
     _loadTimeout.cancel();
     _ticker.dispose();
-    _ch?.setMethodCallHandler(null);
     SystemChrome.setPreferredOrientations([]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
   }
 
-  void _onCreated(int id) {
-    _ch = MethodChannel('doolive/map3d_$id')
-      ..setMethodCallHandler((call) async {
-        if (_fake3d) return;
-        if (call.method == 'ready') {
-          _ready();
-        } else if (call.method == 'error' && mounted) {
-          setState(() => _error = call.arguments as String?);
-        }
-      });
-    if (_fake3d) _ready();
-  }
-
-  Future<void> _ready() async {
-    await _call('addMarkers', [
-      for (final m in _moments) {'lat': m.lat, 'lng': m.lng, 'label': m.marker},
+  Future<void> _ready(MapCommand send) async {
+    _send = send;
+    _loadTimeout.cancel();
+    if (_error != null) setState(() => _error = null); // slow, not gone: it made it after the timeout said otherwise
+    // On the story's path, which the smoothing has moved a little from where the points were recorded.
+    _call('addMarkers', [
+      for (final (m, p) in _moments.map((m) => (m, path.at(m.dist)))) {'lat': p.lat, 'lng': p.lng, 'label': m.marker},
     ]);
+    await _setup;
+    if (!mounted) return;
     _start();
+    if (!_recording) return;
+    // Write frames only once the map has been put at the story's opening.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    if (mounted && _recording) await _recorder.invokeMethod('go');
   }
 
-  Future<T?> _call<T>(String method, [Object? args]) async {
-    try {
-      return await _ch?.invokeMethod<T>(method, args);
-    } on PlatformException catch (e) {
-      if (!_fake3d) debugPrint('map3d $method: ${e.message}');
-      return null;
-    }
-  }
+  /// Completes when the map has taken the command. A page busy loading tiles takes it late, so the story's
+  /// set pieces await it: counted from the send, a late fly would eat into the time its shot is held.
+  /// Not for ever, though: a map that has stopped answering must not keep the story, or a recording, from ending.
+  Future<void>? _call(String method, [Object? args]) =>
+      _send?.call(method, args).timeout(const Duration(seconds: 5), onTimeout: () {});
 
   Future<bool> _wait(int gen, int ms) async {
     await Future<void>.delayed(Duration(milliseconds: ms));
@@ -164,92 +216,93 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
 
   Future<void> _start() async {
     final gen = ++_gen;
-    _d = 0;
+    _d = _drawn = _pillLeft = 0;
     _next = 0;
-    _holdLeft = _pillLeft = Duration.zero;
-    final o = _overview, p0 = path.at(0), p1 = path.at(_look);
+    _stopMs = -1;
+    final o = _overview, p0 = path.at(0), p1 = _eye(_look);
     _heading = bearing(p0.lat, p0.lng, p1.lat, p1.lng);
     setState(() {
       _phase = _Phase.intro;
       _shown = _pill = null;
       _playing = _title = true;
     });
-    _call('setProgress', {'index': 0, 'lat': p0.lat, 'lng': p0.lng});
+    _call('reset');
+    _call('markers', false); // they'd only clutter the two shots of the whole route
     // Opening shot: the whole route from high up under the title, then dive to the start.
-    _call('flyTo', {
-      'lat': o.lat, 'lng': o.lng, 'alt': 0.0, // relative to ground
-      'heading': _heading, 'tilt': 45.0, 'range': o.range, 'durationMs': 1500,
+    await _call('flyTo', {
+      'lat': o.lat, 'lng': o.lng,
+      'heading': _heading, 'tilt': 45.0, 'range': o.range, 'durationMs': 2000,
     });
-    if (!await _wait(gen, 3000)) return;
+    if (!await _wait(gen, _overviewMs)) return;
     setState(() => _title = false);
-    _call('flyTo', {
-      'lat': p0.lat, 'lng': p0.lng, 'alt': 0.0,
-      'heading': _heading, 'tilt': _tilt, 'range': _range, 'durationMs': 3000,
+    _call('markers', true);
+    await _call('flyTo', {
+      'lat': p0.lat, 'lng': p0.lng,
+      'heading': _heading, 'tilt': _tilt, 'range': _range, 'durationMs': 4000,
     });
-    if (!await _wait(gen, 3200)) return;
-    // GPS altitude is noisy / ellipsoidal; anchor it to the map's ground height at the start.
-    final ground = await _call<double>('centerAltitude');
-    if (!mounted || gen != _gen) return;
-    _altOffset = ground == null ? 0 : ground - p0.alt;
+    if (!await _wait(gen, _diveMs)) return;
     _last = Duration.zero;
     setState(() => _phase = _Phase.run);
     if (!_ticker.isActive) _ticker.start();
   }
 
   void _tick(Duration now) {
-    final dt = _last == Duration.zero ? Duration.zero : now - _last;
+    final dt = _last == Duration.zero ? 0.0 : (now - _last).inMicroseconds / 1e6;
     _last = now;
     if (_phase != _Phase.run || !_playing) return;
 
-    if (_pill != null) {
-      _pillLeft -= dt;
-      if (_pillLeft <= Duration.zero) setState(() => _pill = null);
-    }
-    if (_holdLeft > Duration.zero) {
-      _holdLeft -= dt;
-      if (_holdLeft <= Duration.zero) setState(() => _shown = null);
+    if (_pill != null && (_pillLeft -= dt) <= 0) setState(() => _pill = null);
+
+    if (_stopMs >= 0) {
+      // Photo stop: the dot waits while the camera closes in, the photo opens out of it, then back.
+      _stopMs += dt * 1000;
+      final shown = _stopMs >= _zoomInMs && _stopMs < _zoomInMs + _photoMs ? _moments[_next - 1] : null;
+      if (shown != _shown) setState(() => _shown = shown);
+      if (_stopMs >= _zoomInMs + _photoMs + _closeMs + _zoomOutMs) _stopMs = -1;
+      if (shown == null) _sendFrame(); // while the photo covers the map there is nothing to move
       return;
     }
 
-    _d += path.length / _runSeconds * dt.inMicroseconds / 1e6;
+    _d += path.length / _runSeconds * dt;
     while (_next < _moments.length && _d >= _moments[_next].dist) {
       final m = _moments[_next++];
       if (m.photos.isEmpty) {
         _pill = m; // highlights don't stop the flight
-        _pillLeft = const Duration(seconds: 3);
+        _pillLeft = 3;
         continue;
       }
       _d = m.dist;
-      _holdLeft = const Duration(milliseconds: 3200);
-      _shown = m;
+      _stopMs = 0;
+      for (final p in m.photos) {
+        precacheImage(_PhotoFrame.image(p), context, onError: (_, _) {}); // decoded by the time the zoom ends
+      }
       break;
     }
-    if (_d >= path.length) {
+    if (_stopMs < 0 && _d >= path.length) {
       _d = path.length;
-      _sendFrame(now, force: true);
+      _sendFrame();
       _outro();
       return;
     }
-    _sendFrame(now);
-    setState(() {}); // elevation progress
+    _sendFrame();
+    // The distance and the chart barely change within a frame, and rebuilding the page costs the map frames.
+    if (_d - _drawn > path.length / 300) setState(() => _drawn = _d);
   }
 
-  void _sendFrame(Duration now, {bool force = false}) {
-    final p = path.at(_d), ahead = path.at(_d + _look);
-    if (haversine(p.lat, p.lng, ahead.lat, ahead.lng) > 1) {
-      final target = bearing(p.lat, p.lng, ahead.lat, ahead.lng);
+  void _sendFrame() {
+    final p = path.at(_d), eye = _eye(_d), ahead = _eye(_d + _look), zoom = _zoom;
+    if (haversine(eye.lat, eye.lng, ahead.lat, ahead.lng) > 1) {
+      final target = bearing(eye.lat, eye.lng, ahead.lat, ahead.lng);
       final delta = ((target - _heading + 540) % 360) - 180; // shortest turn
       _heading = (_heading + delta * 0.04 + 360) % 360; // ease, so the camera never snaps
     }
+    // Only where the story is now; the map eases its camera, the dot and the line there every frame.
+    // Closing in on a photo spot the camera turns to the dot itself: the photo opens from the middle.
     _call('setCamera', {
-      'lat': p.lat, 'lng': p.lng, 'alt': p.alt + _altOffset,
-      'heading': _heading, 'tilt': _tilt, 'range': _range,
+      'pos': p.index + p.f,
+      'lat': eye.lat + (p.lat - eye.lat) * zoom, 'lng': eye.lng + (p.lng - eye.lng) * zoom,
+      'heading': _heading, 'tilt': _tilt, 'range': _range * math.pow(0.4, zoom),
     });
-    // Re-tessellating the bright line every frame is wasteful; ~12 updates/s looks continuous.
-    if (force || now - _lastPathSend > const Duration(milliseconds: 80)) {
-      _lastPathSend = now;
-      _call('setProgress', {'index': p.index, 'lat': p.lat, 'lng': p.lng});
-    }
   }
 
   Future<void> _outro() async {
@@ -259,14 +312,15 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
       _shown = _pill = null;
     });
     final o = _overview;
-    _call('flyAround', {
+    _call('markers', false); // nothing over the route in its last, full view
+    await _call('flyAround', {
       'lat': o.lat, 'lng': o.lng,
       'heading': _heading, 'tilt': 50.0, 'range': o.range,
-      'durationMs': 7000, 'rounds': 0.15,
+      'durationMs': 14000, 'rounds': 0.15,
     });
-    if (!await _wait(gen, 6000)) return;
+    if (!await _wait(gen, _closingMs)) return;
     setState(() => _phase = _Phase.end);
-    if (!await _wait(gen, 2500)) return;
+    if (!await _wait(gen, _endCardMs)) return;
     if (_recording) await _stopRecording();
     if (mounted) setState(() => _phase = _Phase.done);
   }
@@ -279,23 +333,32 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
     setState(() => _playing = !_playing);
   }
 
-  /// Asks for screen-capture consent, then replays the story from the top while recording it.
+  /// Has the phone make a video of the story: it moves the story off the screen to where the frames are taken and
+  /// covers the app with a progress screen (StoryRecorder.kt). Asked before the map exists, so that the map is made
+  /// where it will be filmed. Moved there afterwards, it draws nothing for the first second of the video.
   Future<void> _record() async {
-    final ok = await _recorder.invokeMethod<bool>('start') ?? false;
-    if (!ok || !mounted) return;
-    setState(() => _recording = true); // hides the controls
-    _start();
-    // Write frames only once the consent dialog has faded and the story is back at its opening.
-    await Future<void>.delayed(const Duration(milliseconds: 300));
-    if (mounted) await _recorder.invokeMethod('go');
+    final ok = await _recorder.invokeMethod<bool>('start', ReplayPage.lengthOf(a).inMilliseconds) ?? false;
+    if (ok && (!mounted || _error != null)) {
+      _recorder.invokeMethod('stop', {'keep': false}); // or the progress screen would stay up for good
+    } else if (ok) {
+      setState(() => _recording = true); // hides the controls
+    } else if (mounted) {
+      // The phone wouldn't set up the video. Without a word it looks like a save that saves nothing. Just play.
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('이 기기에서는 영상을 만들지 못했어요.')));
+    }
   }
 
   Future<void> _stopRecording() async {
+    _recording = false; // from here the video is kept, whatever becomes of this page
+    final messenger = ScaffoldMessenger.of(context);
     final where = await _recorder.invokeMethod<String>('stop', {'keep': true});
-    if (!mounted) return;
-    setState(() => _recording = false);
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(where == null ? '영상 녹화가 중간에 멈췄어요.' : '영상을 저장했어요: $where')));
+    messenger.showSnackBar(
+        SnackBar(content: Text(where == null ? '영상을 저장하지 못했어요.' : '영상을 저장했어요: $where')));
+    if (!mounted || !widget.record) return;
+    // Not left to dispose(): that waits for this page's closing animation, which doesn't run while the app is out
+    // of sight, and the app would come back lying down.
+    SystemChrome.setPreferredOrientations([]);
+    Navigator.pop(context); // came only to make the video
   }
 
   @override
@@ -306,55 +369,84 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(fit: StackFit.expand, children: [
-        _Map3D(
-          path: [for (final p in path.pts) [p.lat, p.lng, p.alt]],
-          onCreated: _onCreated,
+        StoryMap(
+          path: _pathArgs,
+          color: routeColor,
+          onReady: _ready,
+          onError: _fail,
         ),
-        if (loading && _error == null) const Center(child: CircularProgressIndicator()),
+        if (loading && _error == null)
+          const Center(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              CircularProgressIndicator(color: brand),
+              SizedBox(height: 14),
+              Text('3D 지도를 준비하고 있어요', style: TextStyle(color: Colors.black54, fontWeight: FontWeight.w700)),
+            ]),
+          ),
         if (_error != null) _ErrorCard(message: _error!),
 
-        // Top-left: elevation profile with progress; the totals once the route is done.
+        // Opening title over a scrim.
+        Positioned.fill(
+          child: AnimatedOpacity(
+            opacity: _title ? 1 : 0,
+            duration: const Duration(milliseconds: 600),
+            child: DecoratedBox(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    stops: [0.35, 1],
+                    colors: [Colors.transparent, Colors.black87]),
+              ),
+              child: Align(
+                alignment: Alignment.bottomLeft,
+                child: Padding(padding: const EdgeInsets.fromLTRB(32, 0, 32, 44), child: _TitleCard(activity: a)),
+              ),
+            ),
+          ),
+        ),
+
+        // Top-left: distance so far and the elevation profile; the totals once the route is done.
         if (!loading)
           Positioned(
             left: 16,
             top: 16,
             child: _Glass(
-              child: ended
-                  ? Wrap(spacing: 20, children: [
-                      _OverlayStat(Icons.straighten, fmtDistance(s.distance)),
-                      _OverlayStat(Icons.timer_outlined, fmtDuration(s.moving)),
-                      _OverlayStat(Icons.terrain, '${s.gain.round()} m'),
-                      _OverlayStat(Icons.speed, fmtSpeed(s.avgSpeed)),
-                    ])
-                  : SizedBox(
-                      width: 240,
-                      height: 34,
-                      child: CustomPaint(
-                        painter: ElevationChart(path, progress: _d / path.length, color: routeColor, dark: true),
-                      ),
-                    ),
+              child: AnimatedSize(
+                duration: const Duration(milliseconds: 350),
+                alignment: Alignment.topLeft,
+                curve: Curves.easeOutCubic,
+                child: ended
+                    ? Row(mainAxisSize: MainAxisSize.min, spacing: 26, children: [
+                        _OverlayStat('거리', fmtDistance(s.distance)),
+                        _OverlayStat('이동 시간', fmtDuration(s.moving)),
+                        _OverlayStat('상승 고도', '${s.gain.round()} m'),
+                        _OverlayStat('평균 속도', fmtSpeed(s.avgSpeed)),
+                      ])
+                    : Row(mainAxisSize: MainAxisSize.min, children: [
+                        SizedBox(width: 92, child: Text(fmtDistance(_d * _counted), style: _bigWhite)),
+                        SizedBox(
+                          width: 190,
+                          height: 34,
+                          child: CustomPaint(
+                            painter: ElevationChart(path, progress: _d / path.length, color: routeColor, dark: true),
+                          ),
+                        ),
+                      ]),
+              ),
             ),
           ),
         Positioned(
           right: 16,
           top: 16,
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-            decoration: BoxDecoration(color: brand, borderRadius: BorderRadius.circular(8)),
-            child: const Text('Doolive',
-                style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w900)),
-          ),
-        ),
-
-        // Opening title.
-        Positioned(
-          left: 32,
-          right: 32,
-          bottom: 56,
-          child: AnimatedOpacity(
-            opacity: _title ? 1 : 0,
-            duration: const Duration(milliseconds: 600),
-            child: _TitleCard(activity: a),
+            padding: const EdgeInsets.fromLTRB(14, 6, 12, 8),
+            decoration: BoxDecoration(
+              color: brand,
+              borderRadius: BorderRadius.circular(22),
+              boxShadow: const [BoxShadow(blurRadius: 8, color: Colors.black26)],
+            ),
+            child: const Wordmark(size: 20, color: Colors.white),
           ),
         ),
 
@@ -368,7 +460,8 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
           ),
         ),
 
-        // Full-screen photos and the end card, revealed by a circle growing from the bottom-left corner.
+        // Full-screen photos and the end card open as a circle from the middle of the screen, which is where
+        // the camera has the "me" dot once it has closed in on a photo spot.
         Positioned.fill(
           child: AnimatedSwitcher(
             duration: const Duration(milliseconds: 550),
@@ -378,7 +471,7 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
               child: child,
             ),
             child: _phase == _Phase.end
-                ? const _EndCard(key: ValueKey('end'))
+                ? _EndCard(key: const ValueKey('end'), activity: a)
                 : _shown != null
                     ? _PhotoFrame(key: ValueKey(_shown), paths: _shown!.photos)
                     : const SizedBox.shrink(),
@@ -391,26 +484,29 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
             right: 12,
             bottom: 12,
             child: _Glass(
-              padding: EdgeInsets.zero,
+              padding: const EdgeInsets.symmetric(horizontal: 4),
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 IconButton(
                   color: Colors.white,
+                  disabledColor: Colors.white38,
                   icon: Icon(_phase == _Phase.done
-                      ? Icons.replay
+                      ? Icons.replay_rounded
                       : _playing
-                          ? Icons.pause
-                          : Icons.play_arrow),
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded),
                   onPressed: _phase == _Phase.run || _phase == _Phase.done ? _togglePlay : null,
                 ),
                 IconButton(
                   color: Colors.white,
+                  disabledColor: Colors.white38,
                   tooltip: '영상으로 저장',
-                  icon: const Icon(Icons.videocam),
+                  icon: const Icon(Icons.videocam_rounded),
                   onPressed: loading ? null : _record,
                 ),
                 IconButton(
                   color: Colors.white,
-                  icon: const Icon(Icons.close),
+                  tooltip: '닫기',
+                  icon: const Icon(Icons.close_rounded),
                   onPressed: () => Navigator.pop(context),
                 ),
               ]),
@@ -421,61 +517,36 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
   }
 }
 
-const _bigWhite = TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800);
-
-/// Hybrid-composition platform view so Flutter overlays draw above the native GL surface.
-class _Map3D extends StatelessWidget {
-  const _Map3D({required this.path, required this.onCreated});
-  final List<List<double>> path;
-  final void Function(int id) onCreated;
-
-  @override
-  Widget build(BuildContext context) => PlatformViewLink(
-        viewType: 'doolive/map3d',
-        surfaceFactory: (context, controller) => AndroidViewSurface(
-          controller: controller as AndroidViewController,
-          gestureRecognizers: {Factory(() => EagerGestureRecognizer())},
-          hitTestBehavior: PlatformViewHitTestBehavior.opaque,
-        ),
-        onCreatePlatformView: (params) => PlatformViewsService.initExpensiveAndroidView(
-          id: params.id,
-          viewType: 'doolive/map3d',
-          layoutDirection: TextDirection.ltr,
-          creationParams: {'path': path, 'color': routeColor.toARGB32()},
-          creationParamsCodec: const StandardMessageCodec(),
-          onFocus: () => params.onFocusChanged(true),
-        )
-          ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
-          ..addOnPlatformViewCreatedListener(onCreated)
-          ..create(),
-      );
-}
+const _bigWhite = TextStyle(
+    color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800, fontFeatures: [FontFeature.tabularFigures()]);
+const _softShadow = [Shadow(blurRadius: 12, color: Colors.black54)];
 
 class _Glass extends StatelessWidget {
-  const _Glass({required this.child, this.padding = const EdgeInsets.symmetric(horizontal: 14, vertical: 10)});
+  const _Glass({required this.child, this.padding = const EdgeInsets.symmetric(horizontal: 16, vertical: 10)});
   final Widget child;
   final EdgeInsets padding;
 
   @override
   Widget build(BuildContext context) => Container(
         padding: padding,
-        decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.55), borderRadius: BorderRadius.circular(16)),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.5),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+        ),
         child: child,
       );
 }
 
 class _OverlayStat extends StatelessWidget {
-  const _OverlayStat(this.icon, this.value);
-  final IconData icon;
-  final String value;
+  const _OverlayStat(this.label, this.value);
+  final String label, value;
 
   @override
-  Widget build(BuildContext context) => Row(mainAxisSize: MainAxisSize.min, children: [
-        Icon(icon, color: Colors.white70, size: 18),
-        const SizedBox(width: 6),
-        Text(value,
-            style: const TextStyle(
-                color: Colors.white, fontWeight: FontWeight.w800, fontFeatures: [FontFeature.tabularFigures()])),
+  Widget build(BuildContext context) =>
+      Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(value, style: _bigWhite),
+        Text(label, style: const TextStyle(color: Colors.white70, fontSize: 11, fontWeight: FontWeight.w600)),
       ]);
 }
 
@@ -484,20 +555,30 @@ class _TitleCard extends StatelessWidget {
   final Activity activity;
 
   @override
-  Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(activity.title,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-                color: Colors.white, fontSize: 40, fontWeight: FontWeight.w900, shadows: [Shadow(blurRadius: 12)])),
-        const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          color: brand,
-          child: Text('${activity.type.label}  ·  ${fmtDate(activity.start)}',
-              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800)),
-        ),
-      ]);
+  Widget build(BuildContext context) {
+    final s = activity.stats;
+    return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Container(
+        padding: const EdgeInsets.fromLTRB(10, 5, 14, 5),
+        decoration: BoxDecoration(color: brand, borderRadius: BorderRadius.circular(20)),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(typeIcon(activity.type), color: Colors.white, size: 16),
+          const SizedBox(width: 6),
+          Text('${activity.type.label}  ·  ${fmtDate(activity.start)}',
+              style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w800)),
+        ]),
+      ),
+      const SizedBox(height: 10),
+      Text(activity.title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+              color: Colors.white, fontSize: 42, height: 1.15, fontWeight: FontWeight.w900, shadows: _softShadow)),
+      const SizedBox(height: 6),
+      Text('${fmtDistance(s.distance)}  ·  ${fmtDuration(s.moving)}  ·  ↑ ${s.gain.round()} m',
+          style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700, shadows: _softShadow)),
+    ]);
+  }
 }
 
 class _Pill extends StatelessWidget {
@@ -525,8 +606,8 @@ class _CircleReveal extends CustomClipper<Path> {
   final double t;
 
   @override
-  Path getClip(Size size) => Path()
-    ..addOval(Rect.fromCircle(center: Offset(36, size.height - 36), radius: size.longestSide * 1.15 * t));
+  Path getClip(Size size) =>
+      Path()..addOval(Rect.fromCircle(center: size.center(Offset.zero), radius: size.longestSide * 0.72 * t));
 
   @override
   bool shouldReclip(_CircleReveal old) => old.t != t;
@@ -538,59 +619,55 @@ class _PhotoFrame extends StatelessWidget {
   const _PhotoFrame({super.key, required this.paths});
   final List<String> paths;
 
+  static ImageProvider image(String p) => ResizeImage(FileImage(File(p)), width: 1920, policy: ResizeImagePolicy.fit);
+
   @override
   Widget build(BuildContext context) => ColoredBox(
         color: Colors.black,
+        child: Row(spacing: 4, children: [for (final p in paths) Expanded(child: _photo(p))]),
+      );
+
+  static Widget _photo(String p) => ClipRect(
         child: Stack(fit: StackFit.expand, children: [
-          Row(children: [
-            for (final (i, p) in paths.indexed) ...[
-              if (i > 0) const SizedBox(width: 4),
-              Expanded(child: _photo(p)),
-            ],
-          ]),
-          const Positioned(
-            left: 16,
-            bottom: 16,
-            child: CircleAvatar(
-                radius: 20,
-                backgroundColor: Colors.white,
-                child: Icon(Icons.photo_camera, color: Colors.black87, size: 20)),
+          ImageFiltered(
+            imageFilter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
+            child: Image(image: image(p), fit: BoxFit.cover, errorBuilder: (_, _, _) => const SizedBox()),
+          ),
+          Image(
+            image: image(p),
+            fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => const Icon(Icons.broken_image, color: Colors.white54, size: 48),
           ),
         ]),
       );
-
-  static Widget _photo(String p) {
-    final image = ResizeImage(FileImage(File(p)), width: 1920, policy: ResizeImagePolicy.fit);
-    return ClipRect(
-      child: Stack(fit: StackFit.expand, children: [
-        ImageFiltered(
-          imageFilter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
-          child: Image(image: image, fit: BoxFit.cover, errorBuilder: (_, _, _) => const SizedBox()),
-        ),
-        Image(
-          image: image,
-          fit: BoxFit.contain,
-          errorBuilder: (_, _, _) => const Icon(Icons.broken_image, color: Colors.white54, size: 48),
-        ),
-      ]),
-    );
-  }
 }
 
 class _EndCard extends StatelessWidget {
-  const _EndCard({super.key});
+  const _EndCard({super.key, required this.activity});
+  final Activity activity;
 
   @override
-  Widget build(BuildContext context) => const ColoredBox(
-        color: brand,
-        child: Center(
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Text('Doolive', style: TextStyle(color: Colors.white, fontSize: 56, fontWeight: FontWeight.w900)),
-            SizedBox(height: 4),
-            Text('내 길을 3D로 다시 보기', style: TextStyle(color: Colors.white70, fontSize: 16)),
-          ]),
-        ),
-      );
+  Widget build(BuildContext context) {
+    final s = activity.stats;
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF00C27C), brand, Color(0xFF00774C)]),
+      ),
+      child: Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Wordmark(size: 64, color: Colors.white),
+          const SizedBox(height: 10),
+          const Text('내 길을 3D로 다시 보기', style: TextStyle(color: Colors.white70, fontSize: 16)),
+          const SizedBox(height: 22),
+          Text('${activity.title}  ·  ${fmtDistance(s.distance)}  ·  ${fmtDuration(s.moving)}',
+              style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
+        ]),
+      ),
+    );
+  }
 }
 
 class _ErrorCard extends StatelessWidget {
@@ -603,7 +680,6 @@ class _ErrorCard extends StatelessWidget {
           padding: const EdgeInsets.all(24),
           child: Container(
             padding: const EdgeInsets.all(16),
-            // Opaque: the SDK's own loading spinner sits underneath.
             decoration: BoxDecoration(color: const Color(0xF2202124), borderRadius: BorderRadius.circular(16)),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
               const Icon(Icons.error_outline, color: Colors.white, size: 40),
@@ -611,9 +687,6 @@ class _ErrorCard extends StatelessWidget {
               const Text('3D 지도를 불러오지 못했어요', style: _bigWhite),
               const SizedBox(height: 8),
               Text(message, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white70)),
-              const SizedBox(height: 8),
-              const Text('android/secrets.properties의 MAPS_API_KEY와\n"Maps 3D SDK for Android" 사용 설정을 확인하세요.',
-                  textAlign: TextAlign.center, style: TextStyle(color: Colors.white54, fontSize: 12)),
             ]),
           ),
         ),

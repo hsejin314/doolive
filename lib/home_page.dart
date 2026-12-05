@@ -10,8 +10,9 @@ import 'store.dart';
 import 'widgets.dart';
 
 class HomePage extends StatelessWidget {
-  const HomePage({super.key, required this.store});
+  const HomePage({super.key, required this.store, required this.onRecord});
   final ActivityStore store;
+  final VoidCallback onRecord; // opens the record tab
 
   Future<void> _importGpx(BuildContext context) async {
     final path = (await FilePicker.pickFile())?.path;
@@ -38,37 +39,98 @@ class HomePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
-          title: const Text('Doolive', style: TextStyle(fontWeight: FontWeight.w900, color: brand)),
+          title: const Wordmark(size: 26),
           actions: [
             IconButton(
               tooltip: 'GPX 가져오기',
               icon: const Icon(Icons.file_upload_outlined),
               onPressed: () => _importGpx(context),
             ),
+            const SizedBox(width: 4),
           ],
         ),
         body: ListenableBuilder(
           listenable: store,
           builder: (context, _) => store.items.isEmpty
-              ? const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(32),
-                    child: Text('아직 활동이 없어요.\n기록 탭에서 시작하거나 GPX 파일을 가져오세요.',
-                        textAlign: TextAlign.center, style: TextStyle(height: 1.6)),
-                  ),
-                )
+              ? _empty(context)
               : ListView.separated(
-                  padding: const EdgeInsets.all(12),
-                  itemCount: store.items.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 12),
-                  itemBuilder: (context, i) => ActivityCard(
-                    activity: store.items[i],
-                    onTap: () => Navigator.push(context,
-                        MaterialPageRoute(builder: (_) => DetailPage(store: store, activity: store.items[i]))),
-                  ),
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                  itemCount: store.items.length + 1,
+                  separatorBuilder: (_, _) => const SizedBox(height: 14),
+                  itemBuilder: (context, i) => i == 0
+                      ? _WeekCard(store.items)
+                      : ActivityCard(
+                          activity: store.items[i - 1],
+                          onTap: () => Navigator.push(context,
+                              MaterialPageRoute(builder: (_) => DetailPage(store: store, activity: store.items[i - 1]))),
+                        ),
                 ),
         ),
       );
+
+  Widget _empty(BuildContext context) => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            CircleAvatar(
+              radius: 48,
+              backgroundColor: brand.withValues(alpha: 0.12),
+              child: const Icon(Icons.terrain_rounded, size: 48, color: brand),
+            ),
+            const SizedBox(height: 20),
+            Text('첫 활동을 기록해 보세요',
+                style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800)),
+            const SizedBox(height: 8),
+            Text('달리기·하이킹·자전거 경로를 기록하면\n3D 스토리로 다시 볼 수 있어요.',
+                textAlign: TextAlign.center, style: TextStyle(height: 1.5, color: Colors.grey.shade700)),
+            const SizedBox(height: 24),
+            FilledButton.icon(
+                onPressed: onRecord, icon: const Icon(Icons.play_arrow_rounded), label: const Text('기록 시작')),
+            const SizedBox(height: 4),
+            TextButton.icon(
+              onPressed: () => _importGpx(context),
+              icon: const Icon(Icons.file_upload_outlined),
+              label: const Text('GPX 파일 가져오기'),
+            ),
+          ]),
+        ),
+      );
+}
+
+/// This week at a glance.
+class _WeekCard extends StatelessWidget {
+  const _WeekCard(this.items);
+  final List<Activity> items;
+
+  @override
+  Widget build(BuildContext context) {
+    final from = weekStart(DateTime.now());
+    final week = [for (final a in items) if (!a.start.isBefore(from)) a];
+    final time = week.fold(Duration.zero, (s, a) => s + a.stats.moving);
+    const soft = TextStyle(color: Colors.white70, fontWeight: FontWeight.w700);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(20, 18, 12, 18),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20),
+        gradient: const LinearGradient(
+            begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [brand, Color(0xFF007A55)]),
+      ),
+      child: Row(children: [
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('이번 주', style: soft),
+            const SizedBox(height: 4),
+            Text(fmtDistance(week.fold(0.0, (s, a) => s + a.stats.distance)),
+                style: const TextStyle(color: Colors.white, fontSize: 34, height: 1.15, fontWeight: FontWeight.w900)),
+            const SizedBox(height: 4),
+            Text(week.isEmpty ? '이번 주 첫 활동을 기록해 보세요' : '활동 ${week.length}회 · ${fmtDuration(time)}',
+                style: soft),
+          ]),
+        ),
+        const Icon(Icons.terrain_rounded, size: 76, color: Colors.white24),
+      ]),
+    );
+  }
 }
 
 class ActivityCard extends StatelessWidget {
@@ -84,43 +146,44 @@ class ActivityCard extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          ListTile(
-            leading: CircleAvatar(
-                backgroundColor: brand.withValues(alpha: 0.15), child: Icon(typeIcon(a.type), color: brand)),
-            title: Text(a.title, style: const TextStyle(fontWeight: FontWeight.w800)),
-            subtitle: Text('${fmtDate(a.start)} · ${a.type.label}'),
-          ),
           SizedBox(
-            height: 150,
+            height: 160,
             child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               Expanded(
-                child: Container(
-                  color: const Color(0xFFEFF3EE),
-                  child: CustomPaint(painter: RoutePainter(downsample(a.points, 300))),
-                ),
+                child: Stack(fit: StackFit.expand, children: [
+                  DecoratedBox(
+                    decoration: thumbBackground,
+                    child: CustomPaint(painter: RoutePainter(downsample(a.points, 300))),
+                  ),
+                  Positioned(left: 12, top: 12, child: Tag(a.type.label, icon: typeIcon(a.type))),
+                ]),
               ),
               if (a.photos.isNotEmpty)
                 SizedBox(
                   width: 130,
                   child: Stack(fit: StackFit.expand, children: [
-                    Image.file(File(a.photos.first.path), fit: BoxFit.cover,
+                    Image.file(File(a.photos.first.path), fit: BoxFit.cover, cacheWidth: 400,
                         errorBuilder: (_, _, _) => const ColoredBox(color: Colors.black12)),
                     if (a.photos.length > 1)
-                      Positioned(
-                        right: 8,
-                        bottom: 8,
-                        child: Chip(label: Text('+${a.photos.length - 1}'), visualDensity: VisualDensity.compact),
-                      ),
+                      Positioned(right: 8, bottom: 8, child: Tag('+${a.photos.length - 1}', icon: Icons.photo)),
                   ]),
                 ),
             ]),
           ),
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-              StatTile('거리', fmtDistance(s.distance)),
-              StatTile('시간', fmtDuration(s.moving)),
-              StatTile('상승 고도', '${s.gain.round()} m'),
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 2),
+            child: Text(a.title, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text(fmtDate(a.start), style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 14, 8, 16),
+            child: Row(children: [
+              Expanded(child: StatTile('거리', fmtDistance(s.distance))),
+              Expanded(child: StatTile('시간', fmtDuration(s.moving))),
+              Expanded(child: StatTile('상승 고도', '${s.gain.round()} m')),
             ]),
           ),
         ]),

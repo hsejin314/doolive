@@ -1,0 +1,228 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.13.0/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@5.13.0/dist/maplibre-gl.js"></script>
+<style>
+  html, body, #map { margin: 0; height: 100%; background: #cfd8dc; }
+  .mk { font: 700 13px sans-serif; background: #fff; border-radius: 12px; padding: 3px 8px;
+        box-shadow: 0 1px 4px #0006; white-space: nowrap; transition: opacity .4s; }
+  .bare .mk { opacity: 0; } /* the `markers` command */
+  /* "Me": a pulsing dot at the head of the travelled route. */
+  .me { width: 20px; height: 20px; z-index: 2; }
+  .me i, .me b { position: absolute; inset: 0; border-radius: 50%; background: var(--route); }
+  .me i { animation: pulse 1.8s ease-out infinite; }
+  .me b { box-sizing: border-box; border: 3px solid #fff; box-shadow: 0 1px 6px #0009; }
+  @keyframes pulse { from { transform: scale(1); opacity: .6; } to { transform: scale(3.2); opacity: 0; } }
+  /* Required attribution, kept small and out of the way of the story overlays (it ends up in the video). */
+  #credit { position: absolute; bottom: 4px; left: 50%; transform: translateX(-50%); font: 10px sans-serif;
+            color: #333; background: #fff9; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
+</style>
+</head>
+<body class="bare"> <!-- labels stay hidden until the story asks for them -->
+<div id="map"></div>
+<div id="credit">© OpenStreetMap contributors · OpenFreeMap · Terrain © Mapzen, AWS</div>
+<script>
+// Doolive 3D story map: MapLibre GL JS with free tiles and no API key.
+//   map: OpenFreeMap (OpenStreetMap data); terrain: Terrain Tiles on AWS (Mapzen terrarium encoding).
+// Dart runs the timeline and calls cmd(method, args); events go back through the `Doolive` JavaScript channel.
+const DEM = {
+  type: 'raster-dem',
+  tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
+  encoding: 'terrarium', tileSize: 256, maxzoom: 15,
+};
+// Layer types MapLibre paints onto the terrain ("draped") instead of drawing directly.
+const DRAPED = ['background', 'fill', 'line', 'raster', 'hillshade', 'color-relief'];
+let map, me, path = [];
+const post = (type, data) => Doolive.postMessage(JSON.stringify({ type, data }));
+window.onerror = (message) => post('error', String(message));
+
+function init(pts, color) {
+  path = pts.map((p) => [p[1], p[0]]); // [lng, lat]
+  if (path.length < 2) path.push(path[0]); // at() needs a segment
+  document.documentElement.style.setProperty('--route', color);
+  map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://tiles.openfreemap.org/styles/liberty',
+    center: path[0], zoom: 12, maxPitch: 85,
+    interactive: false,
+    attributionControl: false, // shown in #credit instead
+  });
+  map.on('error', (e) => console.warn(e.error && e.error.message)); // a missing tile isn't fatal
+  map.on('load', () => {
+    // With terrain on, MapLibre paints the draped layers into one texture per terrain tile and keeps those
+    // textures between frames, but only while the draped layers form ONE unbroken run. A different kind of
+    // layer in between (the style's one-way arrows and 3D buildings) splits the run, and then every texture
+    // is repainted every frame, which is several times slower. So lift those few layers above the last
+    // draped one, and add our own ground layers below them.
+    const layers = map.getStyle().layers, draped = layers.map((l) => DRAPED.includes(l.type));
+    const last = draped.lastIndexOf(true), labels = (layers[last + 1] || {}).id;
+    const lifted = layers.filter((l, i) => i < last && !draped[i]);
+    for (const l of lifted) map.moveLayer(l.id, labels);
+    const top = lifted.length ? lifted[0].id : labels;
+
+    // Relief shading under the roads, plus real 3D terrain (separate sources, as MapLibre recommends).
+    map.addSource('dem', DEM);
+    map.addSource('hillshade', DEM);
+    const roads = layers.find((l, i) => draped[i] && l['source-layer'] === 'transportation');
+    map.addLayer({ id: 'hillshade', type: 'hillshade', source: 'hillshade',
+                   paint: { 'hillshade-exaggeration': 0.45 } }, roads ? roads.id : top);
+    map.setTerrain({ source: 'dem', exaggeration: 1.4 });
+    try {
+      map.setSky({ 'sky-color': '#8fbde6', 'horizon-color': '#dbe9f4', 'fog-color': '#e9eff3',
+                   'sky-horizon-blend': 0.5, 'horizon-fog-blend': 0.6, 'fog-ground-blend': 0.7 });
+    } catch (_) { /* sky is cosmetic */ }
+
+    // Nothing of the route shows until the story gets there: it appears behind the dot, as dots (see dots()).
+    const lit = (radius) => ['case', ['boolean', ['feature-state', 'on'], false], radius, 0];
+    map.addSource('progress', { type: 'geojson', data: dots() });
+    map.addLayer({ id: 'progress-casing', type: 'circle', source: 'progress',
+                   paint: { 'circle-color': '#ffffff', 'circle-radius': lit(4.5) } }, labels);
+    map.addLayer({ id: 'progress', type: 'circle', source: 'progress',
+                   paint: { 'circle-color': color, 'circle-radius': lit(3) } }, labels);
+
+    const el = document.createElement('div');
+    el.className = 'me';
+    el.innerHTML = '<i></i><b></b>';
+    me = pin(el, path[0]);
+    post('ready');
+  });
+}
+
+// A Marker without its terrain check. With terrain on, a Marker reads the depth buffer back from the GPU after
+// every camera move to see whether the ground hides it. Following the route moves the camera every frame, and
+// each read-back waits for the GPU, so a handful of markers cost several times more than drawing the map.
+// ponytail: _updateOpacity is a private method of the pinned MapLibre 5.13.0; if an upgrade drops it, place
+// plain elements with map.project() instead.
+function pin(element, lngLat, anchor) {
+  const marker = new maplibregl.Marker({ element, anchor }).setLngLat(lngLat);
+  marker._updateOpacity = () => {};
+  return marker.addTo(map);
+}
+
+// Google-style camera range (metres from the camera to its target) -> MapLibre zoom.
+// At the default 36.87° field of view the camera sits 1.5 viewport heights from the centre.
+function zoomFor(range, lat) {
+  const metresPerPixel = range / (1.5 * map.getCanvas().clientHeight);
+  return Math.log2(78271.517 * Math.cos(lat * Math.PI / 180) / metresPerPixel);
+}
+// No altitude here: flyTo and easeTo put the camera target on the ground themselves (jumpTo doesn't, see step()).
+const cam = (a) => ({ center: [a.lng, a.lat], zoom: zoomFor(a.range, a.lat),
+                      bearing: a.heading, pitch: Math.min(a.tilt, 85) });
+
+// Point on the route at a fractional index.
+function at(pos) {
+  const i = Math.max(0, Math.min(Math.floor(pos), path.length - 2)), k = pos - i, a = path[i], b = path[i + 1];
+  return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
+}
+
+// The travelled route is a chain of dots that are switched on one by one, not a line that grows. Changing a
+// line's data makes MapLibre repaint the terrain tiles under it, a few tiles many times a second, and that
+// stutters. Dots are drawn straight onto the terrain, and switching one on is only a feature-state change.
+let first = [], on = 0; // first[i]: how many dots come before path[i]; dots [0, on) are switched on
+function dots() {
+  const metres = path.slice(1).map((b, i) => Math.hypot(
+    (b[0] - path[i][0]) * Math.cos(b[1] * Math.PI / 180) * 111320, (b[1] - path[i][1]) * 110540));
+  const gap = Math.max(1, metres.reduce((x, y) => x + y, 0) / 10000); // close enough to read as a line
+  const pts = [];
+  metres.forEach((m, i) => {
+    first.push(pts.length);
+    const n = Math.max(1, Math.ceil(m / gap));
+    for (let j = 0; j < n; j++) pts.push(at(i + j / n));
+  });
+  first.push(pts.length);
+  pts.push(path[path.length - 1]);
+  return { type: 'FeatureCollection', features: pts.map((coordinates, id) =>
+    ({ type: 'Feature', id, properties: {}, geometry: { type: 'Point', coordinates } })) };
+}
+function light(pos) {
+  const i = Math.max(0, Math.min(Math.floor(pos), path.length - 2));
+  const n = first[i] + Math.floor((pos - i) * (first[i + 1] - first[i])) + 1;
+  for (; on < n; on++) map.setFeatureState({ source: 'progress', id: on }, { on: true });
+}
+
+// Follow mode. `setCamera` targets arrive from Dart at whatever rate the WebView channel manages (irregular,
+// and slow on a busy device); every animation frame the camera, the dot and the travelled route ease towards
+// the latest one, so the motion on screen stays even.
+let target = null, mid = null, cur = null, raf = 0, prev = 0, seen = 0;
+function ease(to, from, k) {
+  for (const f of ['pos', 'lat', 'lng']) to[f] += (from[f] - to[f]) * k;
+  to.heading = (to.heading + ((from.heading - to.heading + 540) % 360 - 180) * k + 360) % 360;
+  to.tilt += (from.tilt - to.tilt) * k;
+  to.range *= Math.pow(from.range / to.range, k);
+}
+function step(now) {
+  raf = 0;
+  if (!target) return;
+  // Not below 0: after a rest `prev` is the clock at the last command, and on a struggling device the frame's
+  // own time can be earlier than that. A negative step would throw the camera away from its target.
+  const dt = Math.max(0, Math.min(now - prev, 100)), k = 1 - Math.exp(-dt / 110);
+  prev = now;
+  ease(mid, target, k); // in two passes: with one, the speed still rises and falls with every new target
+  ease(cur, mid, k);
+  // jumpTo keeps the height of the camera target unless told: after a flyTo MapLibre stops following the
+  // ground by itself, the target sinks below a climbing route, and close in the camera ends up inside the hill.
+  map.jumpTo({ ...cam(cur), elevation: map.queryTerrainElevation([cur.lng, cur.lat]) || 0 });
+  me.setLngLat(at(cur.pos));
+  light(cur.pos);
+  if (now - seen < 500) raf = requestAnimationFrame(step); // otherwise rest until the next target
+}
+// Hands the camera back to MapLibre's own animations, with the head where the story left it.
+function unfollow() {
+  if (target) { me.setLngLat(at(target.pos)); light(target.pos); }
+  target = cur = null;
+}
+
+let moveToken = 0; // a newer command cancels a pending follow-up animation
+function cmd(method, a) {
+  const token = ++moveToken;
+  switch (method) {
+    // { pos: where the dot is (fractional path index), lat, lng: where the camera looks (near the dot, but on
+    // a calmer line, so GPS wobble moves the dot and not the whole picture), heading, tilt, range }
+    case 'setCamera':
+      target = a;
+      seen = performance.now();
+      if (!cur) { mid = { ...a }; cur = { ...a }; }
+      if (!raf) { prev = seen; raf = requestAnimationFrame(step); }
+      break;
+    case 'flyTo':
+      unfollow();
+      map.flyTo({ ...cam(a), duration: a.durationMs, essential: true });
+      break;
+    case 'flyAround': {
+      // Pull back to the whole route quickly, then turn slowly around it.
+      unfollow();
+      const turn = a.durationMs * 0.7;
+      map.flyTo({ ...cam(a), duration: a.durationMs - turn, essential: true });
+      map.once('moveend', () => {
+        if (token === moveToken) {
+          map.easeTo({ bearing: a.heading + 360 * a.rounds, duration: turn, easing: (t) => t, essential: true });
+        }
+      });
+      break;
+    }
+    case 'reset': // back to the start: nothing travelled yet
+      target = cur = null;
+      on = 0;
+      map.stop();
+      map.removeFeatureState({ source: 'progress' });
+      me.setLngLat(path[0]);
+      break;
+    case 'markers': // true or false: the labels cover the route when all of it is in view
+      document.body.classList.toggle('bare', !a);
+      break;
+    case 'addMarkers':
+      for (const m of a) {
+        const el = document.createElement('div');
+        el.className = 'mk';
+        el.textContent = m.label;
+        pin(el, [m.lng, m.lat], 'bottom');
+      }
+      break;
+  }
+}
+</script>
+</body>
+</html>

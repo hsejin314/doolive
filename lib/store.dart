@@ -28,16 +28,19 @@ class ActivityStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> save(Activity a) async {
-    // Write-then-rename so a crash mid-write never corrupts an existing activity.
-    final tmp = File('${_dir.path}/${a.id}.json.tmp');
-    await tmp.writeAsString(jsonEncode(a.toJson()));
-    await tmp.rename('${_dir.path}/${a.id}.json');
-    items.removeWhere((x) => x.id == a.id);
-    items.add(a);
-    _sort();
-    notifyListeners();
-  }
+  Future<void> _saved = Future.value();
+
+  /// Saves run one after another: two at once (quick taps in the story editor) would share a temp file.
+  Future<void> save(Activity a) => _saved = _saved.catchError((_) {}).then((_) async {
+        // Write-then-rename so a crash mid-write never corrupts an existing activity.
+        final tmp = File('${_dir.path}/${a.id}.json.tmp');
+        await tmp.writeAsString(jsonEncode(a.toJson()));
+        await tmp.rename('${_dir.path}/${a.id}.json');
+        items.removeWhere((x) => x.id == a.id);
+        items.add(a);
+        _sort();
+        notifyListeners();
+      });
 
   Future<void> delete(Activity a) async {
     final f = File('${_dir.path}/${a.id}.json');
@@ -77,11 +80,11 @@ class Recorder extends ChangeNotifier {
 
   Duration get elapsed => _watch.elapsed;
 
-  /// Returns an error message, or null when location can be used.
-  Future<String?> ensurePermission() async {
+  /// Returns an error message, or null when location can be used. With [ask] false it never shows the prompt.
+  Future<String?> ensurePermission({bool ask = true}) async {
     if (!await Geolocator.isLocationServiceEnabled()) return '휴대폰의 위치 서비스를 켜 주세요.';
     var p = await Geolocator.checkPermission();
-    if (p == LocationPermission.denied) p = await Geolocator.requestPermission();
+    if (p == LocationPermission.denied && ask) p = await Geolocator.requestPermission();
     if (p == LocationPermission.denied) return '위치 권한이 필요해요.';
     if (p == LocationPermission.deniedForever) return '설정에서 Doolive의 위치 권한을 허용해 주세요.';
     return null;

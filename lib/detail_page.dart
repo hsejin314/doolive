@@ -5,8 +5,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 
+import 'editor_page.dart';
 import 'models.dart';
-import 'replay_page.dart';
 import 'store.dart';
 import 'widgets.dart';
 
@@ -133,39 +133,80 @@ class _DetailPageState extends State<DetailPage> {
           padding: const EdgeInsets.all(16),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
-              Icon(typeIcon(a.type), color: brand),
-              const SizedBox(width: 6),
-              Text('${a.type.label} · ${fmtDate(a.start)}', style: t.bodyMedium),
+              Tag(a.type.label, icon: typeIcon(a.type)),
+              const SizedBox(width: 10),
+              Text(fmtDate(a.start), style: TextStyle(color: Colors.grey.shade700)),
             ]),
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
-              icon: const Icon(Icons.threed_rotation),
-              label: const Text('3D 스토리 보기', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
-              onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => ReplayPage(activity: a))),
+            const SizedBox(height: 14),
+            Card(
+              color: const Color(0xFF14231C),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () async {
+                  await Navigator.push(
+                      context, MaterialPageRoute(builder: (_) => EditorPage(store: widget.store, activity: a)));
+                  if (mounted) setState(() {}); // photos may have changed
+                },
+                child: const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Row(children: [
+                    CircleAvatar(
+                      radius: 24,
+                      backgroundColor: routeColor,
+                      child: Icon(Icons.movie_creation_outlined, color: Colors.white, size: 26),
+                    ),
+                    SizedBox(width: 14),
+                    Expanded(
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text('영상 만들기',
+                            style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800)),
+                        SizedBox(height: 2),
+                        Text('사진과 속도를 정해 3D 스토리 영상으로', style: TextStyle(color: Colors.white70, fontSize: 13)),
+                      ]),
+                    ),
+                    Icon(Icons.chevron_right, color: Colors.white54),
+                  ]),
+                ),
+              ),
             ),
-            const SizedBox(height: 20),
-            GridView.count(
-              crossAxisCount: 3,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              childAspectRatio: 1.6,
-              children: [
-                StatTile('거리', fmtDistance(s.distance)),
-                StatTile('이동 시간', fmtDuration(s.moving)),
-                StatTile('전체 시간', fmtDuration(s.duration)),
-                StatTile('평균 속도', fmtSpeed(s.avgSpeed)),
-                StatTile('최고 속도', fmtSpeed(s.maxSpeed)),
-                StatTile('상승 고도', '${s.gain.round()} m'),
-              ],
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 16),
+                child: GridView.count(
+                  crossAxisCount: 3,
+                  shrinkWrap: true,
+                  padding: EdgeInsets.zero,
+                  physics: const NeverScrollableScrollPhysics(),
+                  childAspectRatio: 2,
+                  children: [
+                    StatTile('거리', fmtDistance(s.distance)),
+                    StatTile('이동 시간', fmtDuration(s.moving)),
+                    StatTile('전체 시간', fmtDuration(s.duration)),
+                    StatTile('평균 속도', fmtSpeed(s.avgSpeed)),
+                    StatTile('최고 속도', fmtSpeed(s.maxSpeed)),
+                    StatTile('상승 고도', '${s.gain.round()} m'),
+                  ],
+                ),
+              ),
             ),
-            const SizedBox(height: 8),
-            Text('고도  (최고 ${s.maxAlt.round()} m)', style: t.titleSmall),
-            const SizedBox(height: 8),
-            SizedBox(height: 120, width: double.infinity, child: CustomPaint(painter: ElevationChart(_profile))),
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(children: [
+                  Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                    Text('고도', style: t.titleSmall?.copyWith(fontWeight: FontWeight.w800)),
+                    Text('최고 ${s.maxAlt.round()} m', style: TextStyle(color: Colors.grey.shade700)),
+                  ]),
+                  const SizedBox(height: 12),
+                  SizedBox(height: 120, width: double.infinity, child: CustomPaint(painter: ElevationChart(_profile))),
+                ]),
+              ),
+            ),
             if (a.photos.isNotEmpty) ...[
               const SizedBox(height: 20),
-              Text('사진 ${a.photos.length}장', style: t.titleSmall),
+              Text('사진 ${a.photos.length}장', style: t.titleSmall?.copyWith(fontWeight: FontWeight.w800)),
               const SizedBox(height: 8),
               SizedBox(
                 height: 110,
@@ -174,8 +215,8 @@ class _DetailPageState extends State<DetailPage> {
                   itemCount: a.photos.length,
                   separatorBuilder: (_, _) => const SizedBox(width: 8),
                   itemBuilder: (_, i) => ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: Image.file(File(a.photos[i].path), width: 110, height: 110, fit: BoxFit.cover),
+                    borderRadius: BorderRadius.circular(14),
+                    child: Image.file(File(a.photos[i].path), width: 110, height: 110, fit: BoxFit.cover, cacheWidth: 330),
                   ),
                 ),
               ),
