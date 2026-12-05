@@ -41,7 +41,8 @@
     - `jumpTo`에는 `elevation`(그 지점의 지형 높이)을 같이 줍니다. 안 주면 `flyTo` 뒤로 카메라 목표 높이가 고정돼 오르막에서 카메라가 산속으로 들어갑니다.
   - 지도 출처 표기(`#credit`)는 라이선스 조건이라 지우지 않습니다. 영상에도 들어가야 합니다.
 - 2D 지도(기록·상세 화면)는 `google_maps_flutter`를 씁니다.
-- 앱 아이콘과 시작 화면: `res/drawable/ic_launcher_foreground.xml`(구불구불한 경로 끝에 주황 점)을 적응형 아이콘과 `launch_background.xml`이 같이 씁니다. `mipmap-*dpi`의 PNG는 Android 7용 같은 그림입니다.
+- 앱 아이콘과 시작 화면: `res/drawable/ic_launcher_foreground.xml`(한 바퀴 도는 경로로 그린 D, 그 안의 진행 방향 화살표, 경로 위의 주황 "나" 점)을 적응형 아이콘과 `launch_background.xml`, 영상 만들기 알림이 같이 씁니다. `mipmap-*dpi`의 PNG는 Android 7용 같은 그림입니다.
+- "Doolive" 글자(`lib/widgets.dart`의 `Wordmark`)는 글꼴이 아니라 그림입니다. 첫 글자 D가 아이콘의 D와 같은 숫자로 그려지고, 나머지 글자도 같은 굵기의 둥근 선입니다. 아이콘의 모양을 바꾸면 둘을 같이 바꿉니다.
 
 ## API 키
 - `android/secrets.properties`에 `MAPS_API_KEY=...`를 넣습니다(git 제외). 2D 지도용이며 **Maps SDK for Android**가 사용 설정되어 있어야 합니다.

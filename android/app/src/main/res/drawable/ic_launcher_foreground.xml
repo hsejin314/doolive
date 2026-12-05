@@ -1,21 +1,40 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Doolive mark: a winding route that ends in the "me" dot of the 3D story. Also used on the launch screen.
-     The mipmap-*dpi PNGs (Android 7 only, no adaptive icons there) are the same mark on a green tile. -->
+<!-- Doolive mark: the D is a loop route, the arrow in it is the heading, and the orange dot is the "me" dot of the
+     3D story riding the route. Also used on the launch screen and as the notification icon. A notification shows
+     only the shape, so the room around the dot is cut out of the D rather than painted green.
+     The mipmap-*dpi PNGs (Android 7 only, no adaptive icons there) are the same mark on a green tile.
+     The wordmark in lib/widgets.dart starts with this same D; keep the numbers the same in both. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:pathData="M38,74 C55,74 68,69 64,59 C60,49 42,55 42,45 C42,37 54,36 66,37"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="7"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M58,37 a10,10 0 1,0 20,0 a10,10 0 1,0 -20,0" />
-    <path
-        android:fillColor="#FF6A13"
-        android:pathData="M62,37 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.9"
+        android:scaleY="0.9">
+        <group>
+            <clip-path android:pathData="M0,0 H108 V108 H0 Z M80.1,39.2 a12.5,12.5 0 1,0 -25,0 a12.5,12.5 0 1,0 25,0 Z" />
+            <path
+                android:pathData="M35,31 H50 A23,23 0 0 1 50,77 H35 Z"
+                android:strokeColor="#FFFFFF"
+                android:strokeWidth="9"
+                android:strokeLineJoin="round" />
+        </group>
+        <group
+            android:rotation="45"
+            android:translateX="52.5"
+            android:translateY="58.5">
+            <path
+                android:fillColor="#FFFFFF"
+                android:pathData="M0,-8.1 L6.4,6.8 L0,3 L-6.4,6.8 Z"
+                android:strokeColor="#FFFFFF"
+                android:strokeWidth="2.2"
+                android:strokeLineJoin="round" />
+        </group>
+        <path
+            android:fillColor="#FF6A13"
+            android:pathData="M60.1,39.2 a7.5,7.5 0 1,0 15,0 a7.5,7.5 0 1,0 -15,0" />
+    </group>
 </vector>

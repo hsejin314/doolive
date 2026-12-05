@@ -16,17 +16,91 @@ IconData typeIcon(ActivityType t) => switch (t) {
       ActivityType.other => Icons.place,
     };
 
-/// The Doolive wordmark. Its orange dot is the "me" dot that leads the route in the 3D story.
+/// The Doolive wordmark, drawn rather than typed. Its D is the app icon's D (a loop route with the heading arrow in
+/// it and the orange "me" dot of the 3D story riding it) and the other letters are the same round line.
+/// [size] is its height.
 class Wordmark extends StatelessWidget {
   const Wordmark({super.key, this.size = 24, this.color = brand});
   final double size;
   final Color color;
 
   @override
-  Widget build(BuildContext context) => Text.rich(
-        const TextSpan(text: 'Doolive', children: [TextSpan(text: '.', style: TextStyle(color: routeColor))]),
-        style: TextStyle(color: color, fontSize: size, height: 1, fontWeight: FontWeight.w900, letterSpacing: -0.5),
+  Widget build(BuildContext context) => Semantics(
+        label: 'Doolive',
+        child: CustomPaint(size: Size(size * 252 / 68, size), painter: _WordmarkPainter(color)),
       );
+}
+
+/// In the units of android/.../drawable/ic_launcher_foreground.xml, so the D has the same numbers as the icon.
+class _WordmarkPainter extends CustomPainter {
+  const _WordmarkPainter(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const box = Rect.fromLTWH(26, 20, 252, 68), me = Offset(67.6, 39.2);
+    canvas.scale(size.height / box.height);
+    canvas.translate(-box.left, -box.top);
+    final fill = Paint()..color = color;
+    Paint pen(double width) => Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = width
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    // D, with room cut out of it around the dot.
+    canvas.save();
+    canvas.clipPath(Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(box)
+      ..addOval(Rect.fromCircle(center: me, radius: 12.5)));
+    canvas.drawPath(
+        Path()
+          ..moveTo(35, 31)
+          ..lineTo(50, 31)
+          ..arcToPoint(const Offset(50, 77), radius: const Radius.circular(23))
+          ..lineTo(35, 77)
+          ..close(),
+        pen(9));
+    canvas.restore();
+    canvas.drawCircle(me, 7.5, Paint()..color = routeColor);
+
+    // Heading arrow in the middle of the D.
+    canvas.save();
+    canvas.translate(52.5, 58.5);
+    canvas.rotate(math.pi / 4);
+    final arrow = Path()
+      ..moveTo(0, -8.1)
+      ..lineTo(6.4, 6.8)
+      ..lineTo(0, 3)
+      ..lineTo(-6.4, 6.8)
+      ..close();
+    canvas.drawPath(arrow, fill);
+    canvas.drawPath(arrow, pen(2.2));
+    canvas.restore();
+
+    // o o l i v e
+    canvas.drawCircle(const Offset(102, 62), 15, pen(9));
+    canvas.drawCircle(const Offset(146, 62), 15, pen(9));
+    canvas.drawPath(
+        Path()
+          ..moveTo(176, 31)
+          ..lineTo(176, 77)
+          ..moveTo(191, 47)
+          ..lineTo(191, 77)
+          ..moveTo(204, 47)
+          ..lineTo(217, 77)
+          ..lineTo(230, 47)
+          ..moveTo(239, 62)
+          ..lineTo(269, 62)
+          ..arcToPoint(const Offset(264.6, 72.6), radius: const Radius.circular(15), largeArc: true, clockwise: false),
+        pen(9));
+    canvas.drawCircle(const Offset(191, 32.5), 5.2, fill);
+  }
+
+  @override
+  bool shouldRepaint(_WordmarkPainter old) => old.color != color;
 }
 
 class StatTile extends StatelessWidget {

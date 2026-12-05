@@ -440,7 +440,7 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
           right: 16,
           top: 16,
           child: Container(
-            padding: const EdgeInsets.fromLTRB(14, 6, 12, 8),
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
             decoration: BoxDecoration(
               color: brand,
               borderRadius: BorderRadius.circular(22),
@@ -654,14 +654,15 @@ class _EndCard extends StatelessWidget {
         gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [Color(0xFF00C27C), brand, Color(0xFF00774C)]),
+            colors: [brand, Color(0xFF007F51), Color(0xFF00573A)]),
       ),
       child: Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Wordmark(size: 64, color: Colors.white),
-          const SizedBox(height: 10),
-          const Text('내 길을 3D로 다시 보기', style: TextStyle(color: Colors.white70, fontSize: 16)),
-          const SizedBox(height: 22),
+          const Wordmark(size: 128, color: Colors.white),
+          const SizedBox(height: 12),
+          const Text('Every journey, a beautiful memory.',
+              style: TextStyle(color: Colors.white, fontSize: 19, letterSpacing: 0.4)),
+          const SizedBox(height: 20),
           Text('${activity.title}  ·  ${fmtDistance(s.distance)}  ·  ${fmtDuration(s.moving)}',
               style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
         ]),
