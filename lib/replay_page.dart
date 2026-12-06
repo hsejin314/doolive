@@ -14,21 +14,24 @@ import 'widgets.dart';
 /// A point the story reacts to: photos (the flight stops, closes in and shows them full screen) or a
 /// highlight pill.
 class _Moment {
-  _Moment(this.dist, this.marker, {List<String>? photos, this.text, this.icon}) : photos = photos ?? [];
+  _Moment(this.dist, this.marker, {List<String>? photos, this.text, this.icon, this.hop}) : photos = photos ?? [];
   final double dist; // metres along the story's path
   final String marker;
   final List<String> photos;
   final String? text;
   final IconData? icon;
+  final int? hop; // a later day of a trip starts here, at this point of the path: the story flies over to it
 }
 
-enum _Phase { loading, intro, run, outro, end, done }
+enum _Phase { loading, intro, run, hop, outro, end, done }
 
 // Story timings in ms. Opening: the whole route under the title, then the dive to the start. A photo stop:
-// close in on the dot, show the photo (the editor says how long), let it close, pull back out. Closing: back
+// close in on the dot, show the photo (the editor says how long), let it close, pull back out. The next day of
+// a trip: its card comes up over where the day before ended, then the flight to where it starts. Closing: back
 // out over the whole route with a slow turn, then the end card.
 const _overviewMs = 4000, _diveMs = 4300, _closingMs = 12000, _endCardMs = 2500;
 const _zoomInMs = 1200.0, _closeMs = 500.0, _zoomOutMs = 900.0;
+const _dayCardMs = 900, _hopMs = 3300;
 
 // The story doesn't follow the points as recorded: GPS trouble in them would shake the dot and, with it, the
 // whole picture. Jumps come out first (despike: up to this many fixes in a row thrown off the line drop back
@@ -42,8 +45,10 @@ const _jumpFixes = 5, _calmMetres = 20.0;
 // corner where the dot turns it, and the dot stays within about a twentieth of the screen of the middle.
 const _glideShare = 0.15;
 
-/// Seconds the flight along [metres] of route takes at speed 1.
-double _flightSeconds(double metres) => (18 + metres / 1000 * 4).clamp(20, 60).toDouble();
+/// Seconds the flight along the route takes at speed 1, given the metres of each of its days: every day of a trip
+/// gets the time it would have as a story of its own.
+double _flightSeconds(Iterable<double> days) =>
+    days.fold<double>(0, (s, m) => s + (18 + m / 1000 * 4).clamp(20, 60));
 
 /// 3D flyover story of an activity over terrain (MapLibre, see [StoryMap]), shot in landscape so it
 /// makes a wide video. Dart owns the timeline; the map follows it. The activity's
@@ -56,7 +61,8 @@ class ReplayPage extends StatefulWidget {
   /// Roughly how long the story of [a] runs with its current options.
   static Duration lengthOf(Activity a) => Duration(
       milliseconds: (_overviewMs + _diveMs + _closingMs + _endCardMs +
-              _flightSeconds(a.stats.distance) / a.story.speed * 1000 +
+              (a.dayDistances.length - 1) * (_dayCardMs + _hopMs) +
+              _flightSeconds(a.dayDistances) / a.story.speed * 1000 +
               a.photos.length * (_zoomInMs + a.story.photoSeconds * 1000 + _closeMs + _zoomOutMs))
           .round());
 
@@ -69,18 +75,27 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
   static const _recorder = MethodChannel('doolive/recorder');
 
   Activity get a => widget.activity;
-  late final RoutePath path = RoutePath(smoothAltitude(
-      downsample(smoothRoute(smoothRoute(despike(a.points, _jumpFixes), _calmMetres), _calmMetres), 400), 4));
+  // Each day of a trip by itself: one day isn't smoothed into the next, and a long trip keeps its detail.
+  late final RoutePath path = RoutePath([
+    for (final day in splitDays(a.points))
+      ...smoothAltitude(
+          downsample(smoothRoute(smoothRoute(despike(day, _jumpFixes), _calmMetres), _calmMetres), 400), 4),
+  ]);
   late final List<TrackPoint> _glide = smoothRoute(path.pts, _range * _glideShare); // point for point with path
+  // Where along the path the later days of a trip start.
+  late final List<double> _dayStarts = [
+    for (final (i, p) in path.pts.indexed) if (p.dayStart) path.cum[i],
+  ];
   // The smoothed path is shorter than the distance recorded; the counter still has to end on that number.
   late final double _counted = path.length > 0 ? a.stats.distance / path.length : 1;
   late final double _photoMs = a.story.photoSeconds * 1000;
-  late final double _runSeconds = _flightSeconds(path.length) / a.story.speed;
+  late final double _runSeconds =
+      _flightSeconds([for (final day in splitDays(path.pts)) cumulativeDistance(day).last]) / a.story.speed;
   late final double _range = (path.length * 0.12).clamp(900, 3000) * a.story.zoom;
   late final double _look = (path.length * 0.04).clamp(80, 600).toDouble();
   late final List<_Moment> _moments = _buildMoments();
   late final ({double lat, double lng, double range}) _overview = _wholeRoute();
-  late final List<List<double>> _pathArgs = [for (final p in path.pts) [p.lat, p.lng, p.alt]];
+  late final List<List<double>> _pathArgs = [for (final p in path.pts) [p.lat, p.lng, p.dayStart ? 1 : 0]];
 
   MapCommand? _send;
   late final Ticker _ticker = createTicker(_tick);
@@ -95,7 +110,7 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
   double _pillLeft = 0; // seconds
   Duration _last = Duration.zero;
   int _next = 0; // next moment index
-  _Moment? _shown, _pill;
+  _Moment? _shown, _pill, _day;
 
   List<_Moment> _buildMoments() {
     final m = <_Moment>[];
@@ -110,19 +125,28 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
         m.add(_Moment(x.d, '📷', photos: [x.p.path]));
       }
     }
-    if (!a.story.badges) return m;
+    // A trip says which day it is: the first in passing, the later ones with a stop and a flight ([_hop]).
+    if (a.isTrip) {
+      for (final (i, p) in path.pts.indexed) {
+        if (i > 0 && !p.dayStart) continue;
+        final day = '${dayOf(a.start, p.t)}일차';
+        m.add(_Moment(path.cum[i], '🚩 $day',
+            text: '$day · ${p.t.month}월 ${p.t.day}일', icon: Icons.flag_rounded, hop: i > 0 ? i : null));
+      }
+    }
     final s = a.stats;
-    if ((a.type == ActivityType.cycling || a.type == ActivityType.other) && s.maxSpeed > 0) {
+    if (a.story.badges && (a.type == ActivityType.cycling || a.type == ActivityType.other) && s.maxSpeed > 0) {
       final p = a.points[s.maxSpeedIndex];
       m.add(_Moment(path.cum[path.nearest(p.lat, p.lng)], '🚀 ${fmtSpeed(s.maxSpeed)}',
           text: '최고 속도 ${fmtSpeed(s.maxSpeed)}', icon: Icons.speed));
     }
-    if (s.gain > 20) {
+    if (a.story.badges && s.gain > 20) {
       final p = a.points[s.maxAltIndex];
       m.add(_Moment(path.cum[path.nearest(p.lat, p.lng)], '⛰ ${s.maxAlt.round()} m',
           text: '최고 지점 ${s.maxAlt.round()} m', icon: Icons.terrain));
     }
-    return m..sort((x, y) => x.dist.compareTo(y.dist));
+    // In the order the story meets them; a day starts before a photo taken where it starts.
+    return m..sort((x, y) => x.dist != y.dist ? x.dist.compareTo(y.dist) : (y.hop ?? 0).compareTo(x.hop ?? 0));
   }
 
   ({double lat, double lng, double range}) _wholeRoute() {
@@ -223,7 +247,7 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
     _heading = bearing(p0.lat, p0.lng, p1.lat, p1.lng);
     setState(() {
       _phase = _Phase.intro;
-      _shown = _pill = null;
+      _shown = _pill = _day = null;
       _playing = _title = true;
     });
     _call('reset');
@@ -266,6 +290,12 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
     _d += path.length / _runSeconds * dt;
     while (_next < _moments.length && _d >= _moments[_next].dist) {
       final m = _moments[_next++];
+      if (m.hop != null) {
+        _d = m.dist - 0.01; // the dot comes to rest on the last point of the day before
+        _sendFrame();
+        _hop(m);
+        return;
+      }
       if (m.photos.isEmpty) {
         _pill = m; // highlights don't stop the flight
         _pillLeft = 3;
@@ -289,8 +319,36 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
     if (_d - _drawn > path.length / 300) setState(() => _drawn = _d);
   }
 
+  /// The next day of a trip: its card comes up over where the day before ended, then the camera flies to where
+  /// it starts, which may be next door or a train ride away. The route isn't drawn in between.
+  Future<void> _hop(_Moment m) async {
+    final gen = _gen;
+    setState(() {
+      _phase = _Phase.hop;
+      _day = m;
+      _pill = null;
+    });
+    if (!await _wait(gen, _dayCardMs)) return;
+    _d = m.dist;
+    final p = path.at(_d), ahead = _eye(_d + _look);
+    _heading = bearing(p.lat, p.lng, ahead.lat, ahead.lng);
+    await _call('flyTo', {
+      'pos': m.hop, // the dot goes ahead, under the card
+      'lat': p.lat, 'lng': p.lng,
+      'heading': _heading, 'tilt': _tilt, 'range': _range, 'durationMs': _hopMs - 500,
+    });
+    if (!await _wait(gen, _hopMs)) return;
+    _last = Duration.zero;
+    setState(() {
+      _phase = _Phase.run;
+      _day = null;
+    });
+  }
+
   void _sendFrame() {
-    final p = path.at(_d), eye = _eye(_d), ahead = _eye(_d + _look), zoom = _zoom;
+    // The camera turns to where the route goes next, but not towards the next day of a trip.
+    final dayEnd = _dayStarts.firstWhere((s) => s > _d, orElse: () => path.length + 1) - 1;
+    final p = path.at(_d), eye = _eye(_d), ahead = _eye(math.max(_d, math.min(_d + _look, dayEnd))), zoom = _zoom;
     if (haversine(eye.lat, eye.lng, ahead.lat, ahead.lng) > 1) {
       final target = bearing(eye.lat, eye.lng, ahead.lat, ahead.lng);
       final delta = ((target - _heading + 540) % 360) - 180; // shortest turn
@@ -460,6 +518,21 @@ class _ReplayPageState extends State<ReplayPage> with SingleTickerProviderStateM
           ),
         ),
 
+        // The next day of a trip, while the story moves over to it.
+        Center(
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 500),
+            child: _day == null
+                ? const SizedBox.shrink()
+                : _Glass(
+                    key: ValueKey(_day),
+                    padding: const EdgeInsets.symmetric(horizontal: 30, vertical: 16),
+                    child: Text(_day!.text!,
+                        style: const TextStyle(color: Colors.white, fontSize: 34, fontWeight: FontWeight.w900)),
+                  ),
+          ),
+        ),
+
         // Full-screen photos and the end card open as a circle from the middle of the screen, which is where
         // the camera has the "me" dot once it has closed in on a photo spot.
         Positioned.fill(
@@ -522,7 +595,8 @@ const _bigWhite = TextStyle(
 const _softShadow = [Shadow(blurRadius: 12, color: Colors.black54)];
 
 class _Glass extends StatelessWidget {
-  const _Glass({required this.child, this.padding = const EdgeInsets.symmetric(horizontal: 16, vertical: 10)});
+  const _Glass(
+      {super.key, required this.child, this.padding = const EdgeInsets.symmetric(horizontal: 16, vertical: 10)});
   final Widget child;
   final EdgeInsets padding;
 
@@ -564,7 +638,7 @@ class _TitleCard extends StatelessWidget {
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           Icon(typeIcon(activity.type), color: Colors.white, size: 16),
           const SizedBox(width: 6),
-          Text('${activity.type.label}  ·  ${fmtDate(activity.start)}',
+          Text('${activity.kind}  ·  ${fmtDate(activity.start)}',
               style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w800)),
         ]),
       ),

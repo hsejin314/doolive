@@ -36,11 +36,66 @@ class HomePage extends StatelessWidget {
     }
   }
 
+  /// Several days picked from the list become one trip, whose story is one video. The days themselves stay.
+  Future<void> _joinDays(BuildContext context) async {
+    final picked = <Activity>{};
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setLocal) => AlertDialog(
+          title: const Text('여러 날을 한 여행으로'),
+          contentPadding: const EdgeInsets.only(top: 12),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: ListView(shrinkWrap: true, children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
+                child: Text('합칠 활동을 고르세요. 날짜순으로 이어서 영상 하나로 만들 수 있어요. 원래 활동은 그대로 남아요.'),
+              ),
+              for (final a in store.items)
+                CheckboxListTile(
+                  value: picked.contains(a),
+                  onChanged: (v) => setLocal(() => v! ? picked.add(a) : picked.remove(a)),
+                  title: Text(a.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text('${fmtDate(a.start)} · ${fmtDistance(a.stats.distance)}'),
+                ),
+            ]),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('취소')),
+            FilledButton(
+                onPressed: picked.length < 2 ? null : () => Navigator.pop(c, true), child: const Text('합치기')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !context.mounted) return;
+    try {
+      final trip = joinDays(picked.toList(), 'trip${DateTime.now().millisecondsSinceEpoch}');
+      await store.save(trip);
+      if (context.mounted) {
+        Navigator.push(context, MaterialPageRoute(builder: (_) => DetailPage(store: store, activity: trip)));
+      }
+    } on FormatException catch (e) {
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+    }
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
           title: const Wordmark(size: 26),
           actions: [
+            IconButton(
+              tooltip: '여러 날 합치기',
+              icon: const Icon(Icons.merge_rounded),
+              onPressed: () => _joinDays(context),
+            ),
+            IconButton(
+              tooltip: 'Google 지도 키',
+              icon: const Icon(Icons.key_outlined),
+              onPressed: () => showMapsKeyDialog(context),
+            ),
             IconButton(
               tooltip: 'GPX 가져오기',
               icon: const Icon(Icons.file_upload_outlined),
@@ -58,7 +113,7 @@ class HomePage extends StatelessWidget {
                   itemCount: store.items.length + 1,
                   separatorBuilder: (_, _) => const SizedBox(height: 14),
                   itemBuilder: (context, i) => i == 0
-                      ? _WeekCard(store.items)
+                      ? _WeekCard(store.counted)
                       : ActivityCard(
                           activity: store.items[i - 1],
                           onTap: () => Navigator.push(context,
@@ -100,7 +155,7 @@ class HomePage extends StatelessWidget {
 /// This week at a glance.
 class _WeekCard extends StatelessWidget {
   const _WeekCard(this.items);
-  final List<Activity> items;
+  final Iterable<Activity> items;
 
   @override
   Widget build(BuildContext context) {
@@ -155,7 +210,7 @@ class ActivityCard extends StatelessWidget {
                     decoration: thumbBackground,
                     child: CustomPaint(painter: RoutePainter(downsample(a.points, 300))),
                   ),
-                  Positioned(left: 12, top: 12, child: Tag(a.type.label, icon: typeIcon(a.type))),
+                  Positioned(left: 12, top: 12, child: Tag(a.kind, icon: typeIcon(a.type))),
                 ]),
               ),
               if (a.photos.isNotEmpty)

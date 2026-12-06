@@ -112,7 +112,8 @@ class _RecordPageState extends State<RecordPage> {
             Listener(
               // Touching the map hands the camera to the user; the "my location" button takes it back.
               onPointerDown: (_) => _following ? setState(() => _following = false) : null,
-              child: GoogleMap(
+              child: KeyedMap(
+                  builder: (_) => GoogleMap(
                 initialCameraPosition: const CameraPosition(target: LatLng(37.5665, 126.9780), zoom: 11),
                 // Roughly the panel's height: the user sits in the middle of the map that is left above the
                 // panel, and the Google logo stays visible.
@@ -144,7 +145,7 @@ class _RecordPageState extends State<RecordPage> {
                       icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueGreen),
                     ),
                 },
-              ),
+              )),
             ),
             if (r.state == RecState.idle)
               SafeArea(

@@ -10,6 +10,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final store = ActivityStore();
   await store.load();
+  await loadMapsKey();
   runApp(DooliveApp(store: store));
 }
 

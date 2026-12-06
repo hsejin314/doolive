@@ -12,7 +12,8 @@ typedef MapCommand = Future<void> Function(String method, Object? args);
 class StoryMap extends StatefulWidget {
   const StoryMap({super.key, required this.path, required this.color, required this.onReady, required this.onError});
 
-  /// [[lat, lng, alt], ...]; `setCamera` positions are (fractional) indexes into this list.
+  /// [[lat, lng, 1 where a later day of a trip starts (no route is drawn to it from the point before) or 0], ...];
+  /// `setCamera` positions are (fractional) indexes into this list.
   final List<List<double>> path;
   final Color color;
   final void Function(MapCommand send) onReady;

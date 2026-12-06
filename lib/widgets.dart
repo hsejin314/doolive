@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'models.dart';
 
@@ -103,6 +104,82 @@ class _WordmarkPainter extends CustomPainter {
   bool shouldRepaint(_WordmarkPainter old) => old.color != color;
 }
 
+const _mapsKey = MethodChannel('doolive/mapskey');
+
+/// Whether the Google maps (record and detail screens) have a key: one the user typed in, or one built into the
+/// APK. Null until [loadMapsKey] has asked.
+final mapsKeyReady = ValueNotifier<bool?>(null);
+
+Future<void> loadMapsKey() async => mapsKeyReady.value = await _mapsKey.invokeMethod<bool>('has') ?? false;
+
+/// Where the user types or changes their Google Maps key.
+Future<void> showMapsKeyDialog(BuildContext context) async {
+  final had = mapsKeyReady.value == true;
+  final text = TextEditingController();
+  final typed = await showDialog<String>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('Google 지도 키'),
+      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Text('기록 화면과 활동 상세 화면의 지도는 Google 지도예요. 내 Google 계정에서 받은 '
+            'Maps SDK for Android 키를 붙여 넣으세요.\n\n받는 방법: github.com/hsejin314/doolive'),
+        const SizedBox(height: 12),
+        TextField(
+          controller: text,
+          autofocus: true,
+          autocorrect: false,
+          enableSuggestions: false,
+          decoration: InputDecoration(
+            labelText: 'API 키',
+            hintText: 'AIza…',
+            helperText: had ? '비워 두고 저장하면 넣었던 키를 지워요' : null,
+          ),
+        ),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('취소')),
+        FilledButton(onPressed: () => Navigator.pop(context, text.text), child: const Text('저장')),
+      ],
+    ),
+  );
+  if (typed == null) return;
+  final ready = await _mapsKey.invokeMethod<bool>('set', typed) ?? false;
+  if (!had) {
+    mapsKeyReady.value = ready;
+  } else if (context.mounted) {
+    // The maps that are already up keep the key they started with.
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('앱을 완전히 껐다 켜면 바뀐 키가 적용돼요')));
+  }
+}
+
+/// A Google map, or the way to the key while the app has none. A map made without a key stays empty until the app
+/// is restarted, so none is made before there is a key.
+class KeyedMap extends StatelessWidget {
+  const KeyedMap({super.key, required this.builder});
+  final WidgetBuilder builder;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+        valueListenable: mapsKeyReady,
+        builder: (context, ready, _) => ready == true
+            ? builder(context)
+            : ColoredBox(
+                color: const Color(0xFFE6EAE8),
+                child: ready == null
+                    ? const SizedBox.expand()
+                    : Center(
+                        child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          Icon(Icons.map_outlined, size: 40, color: Colors.grey.shade600),
+                          const SizedBox(height: 8),
+                          const Text('Google 지도 키를 넣으면 지도가 보여요'),
+                          const SizedBox(height: 8),
+                          FilledButton.tonal(onPressed: () => showMapsKeyDialog(context), child: const Text('키 넣기')),
+                        ]),
+                      ),
+              ),
+      );
+}
+
 class StatTile extends StatelessWidget {
   const StatTile(this.label, this.value, {super.key, this.big = false});
   final String label, value;
@@ -181,7 +258,7 @@ class RoutePainter extends CustomPainter {
     final path = Path()..moveTo(at(points.first).dx, at(points.first).dy);
     for (final p in points.skip(1)) {
       final o = at(p);
-      path.lineTo(o.dx, o.dy);
+      p.dayStart ? path.moveTo(o.dx, o.dy) : path.lineTo(o.dx, o.dy); // no line between the days of a trip
     }
     final stroke = Paint()
       ..style = PaintingStyle.stroke

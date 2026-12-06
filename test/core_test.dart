@@ -182,6 +182,39 @@ void main() {
     expect(b.stats.distance, closeTo(a.stats.distance, 1e-6));
   });
 
+  test('joinDays: days end to end as one trip, with nothing counted between them', () {
+    // Each day: 20 m north in 10 s, climbing 20 m. Day [n] is n days later, half a degree further north and
+    // 500 m higher up.
+    Activity day(int n) => Activity(id: '$n', title: '', type: ActivityType.hiking, movingSeconds: 10, points: [
+          for (final p in line([n * 500, n * 500 + 10, n * 500 + 20]))
+            TrackPoint(p.lat + n * 0.5, p.lng, p.alt, p.t.add(Duration(days: n))),
+        ], photos: [PhotoMoment('/$n.jpg', 0, 0, _t0.add(Duration(days: n, seconds: 5)))]);
+
+    final trip = joinDays([day(1), day(0)], 't'); // in any order
+    expect([for (final p in trip.points) p.dayStart], [false, false, false, true, false, false]);
+    expect(trip.title, '2일 여행');
+    expect(trip.kind, '하이킹 · 2일');
+    expect([for (final p in trip.photos) p.path], ['/0.jpg', '/1.jpg']);
+    expect(trip.dayDistances, [closeTo(20, 0.1), closeTo(20, 0.1)]);
+    expect(trip.stats.distance, closeTo(40, 0.2)); // not the 55 km in between
+    expect(trip.stats.gain, closeTo(40, 0.01)); // nor the 500 m
+    expect(trip.stats.duration, const Duration(seconds: 20)); // nor the night
+    expect(trip.stats.moving, const Duration(seconds: 20));
+    expect(Activity.fromJson(trip.toJson()).dayDistances.length, 2);
+    expect(day(0).isTrip, false);
+
+    // The route jumps from the end of one day to the start of the next.
+    final path = RoutePath(trip.points);
+    expect(path.at(path.cum[2] - 0.1).lat, closeTo(trip.points[2].lat, 1e-5));
+    expect(path.at(path.cum[2]).lat, trip.points[3].lat);
+    expect(path.distanceAt(_t0.add(const Duration(hours: 12))), closeTo(20, 0.1)); // a photo of the evening
+    // Every day keeps both its ends, and smoothing keeps the days apart.
+    expect([for (final p in downsample(trip.points, 1)) trip.points.indexOf(p)], [0, 2, 3, 5]);
+    expect([for (final d in splitDays(smoothRoute(despike(trip.points, 5), 20))) d.length], [3, 3]);
+
+    expect(() => joinDays([day(0), day(0)], 't'), throwsFormatException); // the same hours twice
+  });
+
   test('autoTitle uses time of day', () {
     expect(autoTitle(DateTime(2026, 1, 1, 7), ActivityType.hiking), '아침 하이킹');
     expect(autoTitle(DateTime(2026, 1, 1, 19), ActivityType.cycling), '저녁 자전거');

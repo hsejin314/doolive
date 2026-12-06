@@ -93,7 +93,8 @@ class _DetailPageState extends State<DetailPage> {
       body: ListView(children: [
         SizedBox(
           height: 280,
-          child: GoogleMap(
+          child: KeyedMap(
+              builder: (_) => GoogleMap(
             initialCameraPosition: CameraPosition(target: LatLng(a.points.first.lat, a.points.first.lng), zoom: 13),
             mapType: MapType.terrain,
             zoomControlsEnabled: false,
@@ -101,12 +102,13 @@ class _DetailPageState extends State<DetailPage> {
             gestureRecognizers: {Factory(() => EagerGestureRecognizer())},
             onMapCreated: _fit,
             polylines: {
-              Polyline(
-                polylineId: const PolylineId('route'),
-                points: [for (final p in downsample(a.points, 1500)) LatLng(p.lat, p.lng)],
-                color: routeColor,
-                width: 5,
-              ),
+              for (final (i, day) in splitDays(downsample(a.points, 1500)).indexed)
+                Polyline(
+                  polylineId: PolylineId('route$i'),
+                  points: [for (final p in day) LatLng(p.lat, p.lng)],
+                  color: routeColor,
+                  width: 5,
+                ),
             },
             markers: {
               Marker(
@@ -127,13 +129,13 @@ class _DetailPageState extends State<DetailPage> {
                   icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
                 ),
             },
-          ),
+          )),
         ),
         Padding(
           padding: const EdgeInsets.all(16),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
-              Tag(a.type.label, icon: typeIcon(a.type)),
+              Tag(a.kind, icon: typeIcon(a.type)),
               const SizedBox(width: 10),
               Text(fmtDate(a.start), style: TextStyle(color: Colors.grey.shade700)),
             ]),

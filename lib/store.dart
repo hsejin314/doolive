@@ -46,12 +46,22 @@ class ActivityStore extends ChangeNotifier {
     final f = File('${_dir.path}/${a.id}.json');
     if (await f.exists()) await f.delete();
     for (final p in a.photos) {
-      final pf = File(p.path);
-      if (await pf.exists()) await pf.delete();
+      await dropPhoto(p.path, a);
     }
     items.removeWhere((x) => x.id == a.id);
     notifyListeners();
   }
+
+  /// Deletes the file of a photo taken out of [from], unless another activity still shows it: a trip made of
+  /// several days ([joinDays]) shares their photos.
+  Future<void> dropPhoto(String path, Activity from) async {
+    if (items.any((x) => x.id != from.id && x.photos.any((p) => p.path == path))) return;
+    final f = File(path);
+    if (await f.exists()) await f.delete();
+  }
+
+  /// What the statistics count. Not trips: their days are in here already.
+  Iterable<Activity> get counted => items.where((a) => !a.isTrip);
 
   /// Copies a picked photo into app storage so it survives gallery/cache cleanup.
   Future<String> keepPhoto(String src) async {

@@ -40,7 +40,7 @@ const post = (type, data) => Doolive.postMessage(JSON.stringify({ type, data }))
 window.onerror = (message) => post('error', String(message));
 
 function init(pts, color) {
-  path = pts.map((p) => [p[1], p[0]]); // [lng, lat]
+  path = pts.map((p) => [p[1], p[0], p[2]]); // [lng, lat, a later day of a trip starts here]
   if (path.length < 2) path.push(path[0]); // at() needs a segment
   document.documentElement.style.setProperty('--route', color);
   map = new maplibregl.Map({
@@ -123,7 +123,8 @@ function at(pos) {
 // stutters. Dots are drawn straight onto the terrain, and switching one on is only a feature-state change.
 let first = [], on = 0; // first[i]: how many dots come before path[i]; dots [0, on) are switched on
 function dots() {
-  const metres = path.slice(1).map((b, i) => Math.hypot(
+  // Between the days of a trip there is no route: that stretch counts nothing and gets no dots of its own.
+  const metres = path.slice(1).map((b, i) => b[2] ? 0 : Math.hypot(
     (b[0] - path[i][0]) * Math.cos(b[1] * Math.PI / 180) * 111320, (b[1] - path[i][1]) * 110540));
   const gap = Math.max(1, metres.reduce((x, y) => x + y, 0) / 10000); // close enough to read as a line
   const pts = [];
@@ -187,8 +188,9 @@ function cmd(method, a) {
       if (!cur) { mid = { ...a }; cur = { ...a }; }
       if (!raf) { prev = seen; raf = requestAnimationFrame(step); }
       break;
-    case 'flyTo':
+    case 'flyTo': // with `pos`, the dot goes there at once (the next day of a trip starts somewhere else)
       unfollow();
+      if (a.pos != null) me.setLngLat(at(a.pos));
       map.flyTo({ ...cam(a), duration: a.durationMs, essential: true });
       break;
     case 'flyAround': {

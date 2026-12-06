@@ -11,7 +11,9 @@
 ## 구조
 - 서버 없이 폰에만 저장합니다. 활동마다 `<앱 문서 폴더>/activities/<id>.json` 파일 하나, 사진은 `photos/`에 둡니다.
 - `lib/models.dart`: 데이터 모델, 통계, 지리 계산, GPX 파싱, 경로 보간(`RoutePath`). Flutter에 의존하지 않고 테스트 대상입니다.
+  - **여러 날의 여행**은 따로 된 종류가 아니라 활동입니다. `joinDays`가 고른 활동들의 점과 사진을 시간순으로 이어 새 활동을 만들고(원래 활동은 그대로), 둘째 날부터는 그날의 첫 점에 `TrackPoint.dayStart`를 표시합니다(JSON에서는 점의 다섯째 값 `1`). 전날 끝에서 그 점까지는 지나간 길이 아닙니다. `cumulativeDistance`가 그 구간을 0으로 세므로 거리, `RoutePath`, `downsample`이 모두 따라오고, `Stats`는 그 사이의 고도 차와 밤 시간을 세지 않습니다. 날마다 따로 다뤄야 하면 `splitDays`를 씁니다. 점을 새로 만드는 함수는 `dayStart`를 옮겨 적어야 합니다.
 - `lib/store.dart`: `ActivityStore`(저장), `Recorder`(GPS 기록, foreground service)
+  - 여행은 하루치 활동과 사진 파일을 같이 씁니다. 사진 파일은 `dropPhoto`로 지웁니다(다른 활동이 아직 쓰면 남김). 통계와 "이번 주" 카드는 `counted`(여행을 뺀 목록)로 셉니다. 여행까지 세면 같은 거리를 두 번 셉니다.
 - `lib/*_page.dart`: 화면. 하단 탭은 홈 / 기록 / 통계입니다. 앱 전체 모양(흰 카드, 연회색 바탕, 초록 강조)은 `lib/main.dart`의 `_theme` 한 곳에서 정하고, 여러 화면이 같이 쓰는 위젯은 `lib/widgets.dart`에 둡니다.
 - `lib/editor_page.dart`: **영상 만들기** 화면. 끝난 활동의 상세 화면에서 들어와 사진과 스토리 설정을 정한 뒤 `미리 보기`(스토리 재생)나 `영상으로 저장`(진행 화면 뒤에서 스토리를 처음부터 돌려 MP4로 만듦)을 합니다. 바꾼 것은 바로 활동 JSON에 저장합니다.
   - 사진은 `file_picker`의 파일 탐색기로 고릅니다. Android 사진 선택기는 사진의 GPS 정보를 지우고 넘겨주기 때문입니다. 고른 사진은 `photos/`로 복사합니다.
@@ -24,6 +26,7 @@
   - 가기 전의 경로는 보여 주지 않습니다. 주황 경로는 "나" 표식이 지나간 곳에만 그려집니다.
   - 전체 경로가 보이는 두 장면(제목 아래 첫 장면, 마지막 전체 보기)에서는 사진·하이라이트 라벨을 숨깁니다(`markers` 명령). 경로를 가리기 때문입니다.
   - 사진이 나올 곳은 사진의 시각(`PhotoMoment.t`)으로 정합니다(`RoutePath.distanceAt`). 같은 곳을 두 번 지나는 경로에서도 자리가 헷갈리지 않습니다.
+  - 여행(여러 날)은 날마다 따로 다듬어 이어 붙입니다. 경로 비행 시간은 날마다 혼자일 때의 시간을 더한 것입니다. 다음 날의 첫 점에 닿으면 비행을 멈추고(`_hop`) "N일차" 카드를 띄운 채 `flyTo`로 그날의 출발점까지 날아간 뒤 다시 출발합니다. 날 사이에는 주황 경로를 그리지 않습니다(지도에 보내는 경로의 셋째 값이 1인 점 앞에는 점을 깔지 않음).
   - 인트로와 마지막 전체 보기처럼 정해진 시간 동안 보여 주는 장면은 지도가 명령을 받은 뒤부터 시간을 셉니다(`_call`을 `await`). 지도가 답하지 않아도 스토리와 영상이 끝나도록 5초만 기다립니다.
 - `android/.../StoryRecorder.kt`: 스토리를 `Movies/Doolive`의 MP4로 만듭니다. 채널은 `doolive/recorder`(`start(스토리 길이 ms)`/`go`/`stop {keep}`)입니다.
   - 화면 녹화(MediaProjection)가 아닙니다. 메모리에만 있는 화면(비공개 `VirtualDisplay`, 그림이 곧바로 `MediaRecorder`의 입력 표면으로 감)을 만들고, 그 화면의 창(`Presentation`)에 둔 새 `FlutterView`로 엔진을 옮겨 붙입니다. 지도(WebView)도 따라가므로 스토리가 폰 화면 대신 거기에 그려집니다. 그래서 Android의 "화면 공유" 동의 창이 뜨지 않고, 알림 같은 다른 것이 영상에 들어가지 않습니다.
@@ -46,6 +49,12 @@
 
 ## API 키
 - `android/secrets.properties`에 `MAPS_API_KEY=...`를 넣습니다(git 제외). 2D 지도용이며 **Maps SDK for Android**가 사용 설정되어 있어야 합니다.
+- 사용자가 앱에서 자기 키를 넣을 수도 있습니다(홈 화면의 열쇠 아이콘, `widgets.dart`의 `showMapsKeyDialog`). `MainActivity`의 `doolive/mapskey` 채널(`has`/`set`)이 키를 SharedPreferences에 두고, Maps SDK가 읽는 manifest meta-data(`com.google.android.geo.API_KEY`)를 프로세스 안에서 그 값으로 바꿉니다. 넣은 키가 빌드에 든 키보다 먼저입니다.
+  - Maps SDK는 키를 한 번만 읽습니다. 키 없이 만든 지도는 앱을 다시 켤 때까지 비어 있으므로, `GoogleMap`은 꼭 `KeyedMap` 안에 둡니다(키가 없으면 지도 대신 "키 넣기" 안내를 보여 줌).
+  - meta-data를 바꾸는 방식은 Android 15 에뮬레이터에서만 확인했습니다(Android 11부터 프로세스가 `ApplicationInfo`를 캐시하는 데 기댐).
+  - 남에게 줄 APK는 키 없이 빌드합니다: `flutter build apk --release --split-per-abi --target-platform android-arm64 --android-project-arg=noMapsKey=1`. `secrets.properties`의 키가 든 APK는 공개하지 않습니다.
+  - 공개할 APK는 `subst X: <프로젝트 폴더>`로 잡은 드라이브(`X:\`)에서 빌드하고 끝나면 `subst X: /D`로 풉니다. 앱 바이너리에 프로젝트 폴더의 경로가 한 줄 들어가기 때문입니다. GitHub Releases의 APK는 이 PC의 debug 키로 서명되어 있어, 그 키(`~/.android/debug.keystore`)가 바뀌면 받은 사람은 앱을 지우고 다시 깔아야 합니다.
+  - 폰에 깔 APK는 늘 `--split-per-abi`로 빌드하고, 내보낼 때마다 `pubspec.yaml`의 빌드 번호(`+N`)를 올립니다. `--split-per-abi`는 버전 코드에 2000을 더하는데(arm64), 이 옵션 없이 빌드하면 버전 코드가 낮아져 이미 깔린 앱 위에 설치되지 않습니다("앱이 설치되지 않음", `INSTALL_FAILED_VERSION_DOWNGRADE`).
 - 3D 스토리는 키가 필요 없습니다.
 
 ## 명령

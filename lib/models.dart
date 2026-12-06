@@ -15,14 +15,18 @@ enum ActivityType {
 }
 
 class TrackPoint {
-  const TrackPoint(this.lat, this.lng, this.alt, this.t);
+  const TrackPoint(this.lat, this.lng, this.alt, this.t, [this.dayStart = false]);
   final double lat, lng, alt;
   final DateTime t;
 
-  List<num> toJson() => [lat, lng, alt, t.millisecondsSinceEpoch];
+  /// First point of a later day of a trip ([joinDays]). The way here from the point before it, the end of the day
+  /// before, wasn't travelled: it counts no distance and nothing is drawn or smoothed across it.
+  final bool dayStart;
+
+  List<num> toJson() => [lat, lng, alt, t.millisecondsSinceEpoch, if (dayStart) 1];
   factory TrackPoint.fromJson(List<dynamic> j) => TrackPoint(
       (j[0] as num).toDouble(), (j[1] as num).toDouble(), (j[2] as num).toDouble(),
-      DateTime.fromMillisecondsSinceEpoch(j[3] as int));
+      DateTime.fromMillisecondsSinceEpoch(j[3] as int), j.length > 4);
 }
 
 class PhotoMoment {
@@ -60,6 +64,13 @@ class Activity {
 
   late final Stats stats = Stats.of(points, movingSeconds);
   DateTime get start => points.first.t;
+
+  /// Metres travelled on each day: one entry, unless this is a trip made of several days ([joinDays]).
+  late final List<double> dayDistances = [for (final d in splitDays(points)) cumulativeDistance(d).last];
+  bool get isTrip => dayDistances.length > 1;
+
+  /// "하이킹", or "하이킹 · 3일" for a trip.
+  String get kind => isTrip ? '${type.label} · ${dayOf(start, points.last.t)}일' : type.label;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -150,11 +161,16 @@ class Stats {
       moving = ms ~/ 1000;
     }
 
-    // Elevation gain with a 3 m hysteresis to ignore GPS altitude noise.
+    // Elevation gain with a 3 m hysteresis to ignore GPS altitude noise. Between the days of a trip nothing
+    // counts: not the climb to where the next day starts, and not the night.
     var gain = 0.0, ref = pts.first.alt, maxAlt = pts.first.alt, maxAltIndex = 0;
+    var span = pts.last.t.difference(pts.first.t);
     for (var i = 1; i < pts.length; i++) {
       final a = pts[i].alt;
-      if (a > ref + 3) {
+      if (pts[i].dayStart) {
+        ref = a;
+        span -= pts[i].t.difference(pts[i - 1].t);
+      } else if (a > ref + 3) {
         gain += a - ref;
         ref = a;
       } else if (a < ref - 3) {
@@ -167,7 +183,6 @@ class Stats {
     }
 
     // The recorder's timer also counts the wait for the first fix, so it can exceed the point span.
-    final span = pts.last.t.difference(pts.first.t);
     return Stats._(
       distance: cum.last,
       duration: Duration(seconds: math.max(span.inSeconds, moving)),
@@ -204,9 +219,47 @@ double bearing(double lat1, double lng1, double lat2, double lng2) {
 List<double> cumulativeDistance(List<TrackPoint> pts) {
   final cum = List<double>.filled(pts.length, 0);
   for (var i = 1; i < pts.length; i++) {
-    cum[i] = cum[i - 1] + haversine(pts[i - 1].lat, pts[i - 1].lng, pts[i].lat, pts[i].lng);
+    cum[i] = cum[i - 1] + (pts[i].dayStart ? 0 : haversine(pts[i - 1].lat, pts[i - 1].lng, pts[i].lat, pts[i].lng));
   }
   return cum;
+}
+
+/// The days of a trip, each with its own points. An ordinary activity is one day.
+List<List<TrackPoint>> splitDays(List<TrackPoint> pts) {
+  final days = <List<TrackPoint>>[];
+  for (final p in pts) {
+    if (days.isEmpty || p.dayStart) days.add([]);
+    days.last.add(p);
+  }
+  return days;
+}
+
+/// Which day of a trip that began at [start] the time [t] falls on, by the calendar; the first day is 1.
+int dayOf(DateTime start, DateTime t) {
+  DateTime date(DateTime x) => DateTime(x.year, x.month, x.day);
+  // Hours, rounded: a day with a daylight-saving change is an hour longer or shorter.
+  return (date(t).difference(date(start)).inHours / 24).round() + 1;
+}
+
+/// Several activities as one trip, to be told as one story: their points and photos end to end in time order,
+/// each later one's first point marked [TrackPoint.dayStart]. The activities themselves stay as they are.
+Activity joinDays(List<Activity> days, String id) {
+  final d = [...days]..sort((a, b) => a.start.compareTo(b.start));
+  for (var i = 1; i < d.length; i++) {
+    // Photos find their place on the route by their time, so time has to run forwards along it.
+    if (d[i].start.isBefore(d[i - 1].points.last.t)) throw const FormatException('시간이 겹치는 활동은 합칠 수 없어요.');
+  }
+  return Activity(
+    id: id,
+    title: '${dayOf(d.first.start, d.last.points.last.t)}일 여행',
+    type: d.first.type,
+    movingSeconds: d.fold<int>(0, (s, a) => s + a.stats.moving.inSeconds),
+    points: [
+      for (final (i, a) in d.indexed)
+        for (final (j, p) in a.points.indexed) j == 0 ? TrackPoint(p.lat, p.lng, p.alt, p.t, i > 0) : p,
+    ],
+    photos: [for (final a in d) ...a.photos],
+  );
 }
 
 /// A polyline you can sample by distance (used by the 3D replay and charts).
@@ -266,7 +319,8 @@ class RoutePath {
   }
 }
 
-/// Keeps roughly [maxPoints] points, evenly spaced by distance, always keeping first and last.
+/// Keeps roughly [maxPoints] points, evenly spaced by distance, always keeping first and last (of every day,
+/// for a trip).
 List<TrackPoint> downsample(List<TrackPoint> pts, int maxPoints) {
   if (pts.length <= maxPoints) return pts;
   final cum = cumulativeDistance(pts);
@@ -274,7 +328,7 @@ List<TrackPoint> downsample(List<TrackPoint> pts, int maxPoints) {
   final out = <TrackPoint>[pts.first];
   var next = step;
   for (var i = 1; i < pts.length - 1; i++) {
-    if (cum[i] >= next) {
+    if (cum[i] >= next || pts[i].dayStart || pts[i + 1].dayStart) {
       out.add(pts[i]);
       next = cum[i] + step;
     }
@@ -297,7 +351,7 @@ List<TrackPoint> despike(List<TrackPoint> pts, int radius) {
     for (final (i, p) in pts.indexed)
       () {
         final r = math.min(radius, math.min(i, pts.length - 1 - i)), near = pts.sublist(i - r, i + r + 1);
-        return TrackPoint(median(near.map((q) => q.lat)), median(near.map((q) => q.lng)), p.alt, p.t);
+        return TrackPoint(median(near.map((q) => q.lat)), median(near.map((q) => q.lng)), p.alt, p.t, p.dayStart);
       }(),
   ];
 }
@@ -326,7 +380,7 @@ List<TrackPoint> smoothRoute(List<TrackPoint> pts, double metres) {
             sum += w;
           }
         }
-        return TrackPoint(lat / sum, lng / sum, p.alt, p.t);
+        return TrackPoint(lat / sum, lng / sum, p.alt, p.t, p.dayStart);
       }(),
   ];
 }
@@ -341,7 +395,7 @@ List<TrackPoint> smoothAltitude(List<TrackPoint> pts, int radius) => [
             sum += pts[k].alt;
           }
           return sum / (to - from + 1);
-        }(), pts[i].t),
+        }(), pts[i].t, pts[i].dayStart),
     ];
 
 // ---------- photos ----------

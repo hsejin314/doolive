@@ -7,9 +7,11 @@ plugins {
 }
 
 // Google Maps API key lives in android/secrets.properties (git-ignored): MAPS_API_KEY=...
+// An APK meant for other people is built without it (the key is typed in the app instead):
+//   flutter build apk --release --android-project-arg=noMapsKey=1
 val secrets = Properties().apply {
     val f = rootProject.file("secrets.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+    if (f.exists() && !project.hasProperty("noMapsKey")) f.inputStream().use { load(it) }
 }
 
 android {

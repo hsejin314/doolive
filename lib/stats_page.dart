@@ -33,7 +33,7 @@ class _StatsPageState extends State<StatsPage> {
           listenable: widget.store,
           builder: (context, _) {
             final now = DateTime.now(), from = _from(now);
-            final list = [for (final a in widget.store.items) if (from == null || !a.start.isBefore(from)) a];
+            final list = [for (final a in widget.store.counted) if (from == null || !a.start.isBefore(from)) a];
             double dist(Iterable<Activity> xs) => xs.fold(0.0, (s, a) => s + a.stats.distance);
             final time = list.fold(Duration.zero, (s, a) => s + a.stats.moving);
             final gain = list.fold(0.0, (s, a) => s + a.stats.gain);
@@ -69,7 +69,7 @@ class _StatsPageState extends State<StatsPage> {
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                     const Text('최근 8주 거리 (km)', style: bold),
                     const SizedBox(height: 12),
-                    SizedBox(height: 120, child: _Bars(weeklyDistance(widget.store.items, now))),
+                    SizedBox(height: 120, child: _Bars(weeklyDistance(widget.store.counted, now))),
                   ]),
                 ),
               ),

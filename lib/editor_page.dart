@@ -73,8 +73,7 @@ class _EditorPageState extends State<EditorPage> {
     if (d < 0 && !await confirm(context, '이 사진을 활동에서 뺄까요? 기록 중에 찍은 사진은 되돌릴 수 없어요.', '빼기')) return;
     a.photos.remove(p);
     if (d < 0) {
-      final f = File(p.path);
-      if (await f.exists()) await f.delete();
+      await widget.store.dropPhoto(p.path, a);
     } else {
       _put(p.path, d);
     }
